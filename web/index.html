@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DFR Manager</title>
+<link rel="icon" type="image/png" sizes="32x32" href="/web/icon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/web/icon-192.png">
+<link rel="apple-touch-icon" href="/web/icon-192.png">
+<link rel="stylesheet" href="/web/app.css?v=92">
+</head>
+<body>
+<aside id="sidebar">
+  <button id="navToggle" class="logo-btn" type="button" aria-label="Show or hide menu">
+    <img id="agencyLogo" class="mark hidden" alt="">
+    <img id="logoFallback" class="logo-fallback" src="/web/icon-mark-64.png" alt="DFR Manager">
+  </button>
+  <div class="brand-text">
+    <strong id="examinerName"></strong>
+  </div>
+  <div class="nav-section">Workspace</div>
+  <nav id="nav">
+    <button data-view="dashboard" class="tab"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z"/></svg><span class="nav-label">Dashboard</span></button>
+    <button data-view="cases" class="tab"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h18v13H3zM8 7V4h8v3"/></svg><span class="nav-label">Cases</span><span class="nav-count" id="navCaseCount"></span></button>
+    <button data-view="evidence" class="tab"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 2h10v20H7zM11 18h2"/></svg><span class="nav-label">Evidence</span></button>
+    <button data-view="stats" class="tab"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span class="nav-label">Stats</span></button>
+    <button data-view="settings" class="tab"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg><span class="nav-label">Settings</span></button>
+  </nav>
+  <p class="local-note">This desk never leaves this computer. No accounts, no cloud, no shared server.</p>
+  <p class="product-line"><img src="/web/icon-mark-64.png" alt=""><span id="productName">DFR Manager</span></p>
+  <button class="ghost quit-btn" id="quitApp" type="button">Quit</button>
+</aside>
+<main>
+  <header>
+    <div class="head-left">
+      <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+      <p class="kicker" id="kicker">Workstation</p>
+      <h1 id="title">Dashboard</h1>
+    </div>
+    <div class="global-search" id="globalSearchWrap">
+      <input id="deskSearch" type="search" placeholder="Search cases and items" autocomplete="off" spellcheck="false" aria-label="Search cases and items (Ctrl+K)" aria-controls="deskSearchResults" aria-haspopup="listbox">
+      <div id="deskSearchResults" class="search-results hidden" role="listbox" aria-label="Search results"></div>
+    </div>
+  </header>
+  <section id="view"></section>
+</main>
+<div id="itemPanel" class="item-drawer hidden" role="complementary" aria-label="Evidence item"></div>
+<div id="setup" class="setup hidden">
+  <form id="setupForm" class="sheet">
+    <h2>First Run - Examiner Setup</h2>
+    <div class="sheet-body">
+    <p class="help">This copy stays on this computer. Enter the examiner, then choose the vault folder and the templates folder. A backup zip can skip this form. The zip includes the logo.</p>
+    <div class="grid-3">
+      <label>Title<input id="setupTitle"></label>
+      <label>Examiner Name<input id="setupName" autocomplete="off"></label>
+      <label>Initials<input id="setupInitials" maxlength="6" autocomplete="off"></label>
+    </div>
+    <div class="grid-2">
+      <label>Agency<input id="setupAgency" autocomplete="off"></label>
+      <label>Examiner location<input id="setupLocation" autocomplete="off"></label>
+    </div>
+    <label>Vault folder
+      <span class="inline"><input id="setupVault" autocomplete="off"><button type="button" id="setupBrowse" class="ghost">Browse</button></span>
+    </label>
+    <label>Templates folder
+      <span class="inline"><input id="setupTemplates" autocomplete="off"><button type="button" id="setupTemplatesBrowse" class="ghost">Browse</button></span>
+    </label>
+    <label>Agency logo<input id="setupLogo" type="file" accept="image/*"></label>
+    </div>
+    <div class="sheet-footer">
+    <div class="row end">
+      <button type="submit" class="solid">Save</button>
+    </div>
+    <div class="import-line">
+      <input id="setupZip" type="file" accept=".zip">
+      <button type="button" id="setupImport" class="solid">Import backup</button>
+    </div>
+    </div>
+  </form>
+</div>
+<div id="modal" class="modal hidden">
+  <form id="modalForm" class="sheet">
+    <h2 id="modalTitle">New</h2>
+    <div id="modalBody" class="fields sheet-body"></div>
+    <p id="modalError" class="error modal-error hidden" role="alert"></p>
+    <div class="row end sheet-footer">
+      <button type="button" class="ghost" id="modalCancel">Cancel</button>
+      <button type="button" class="ghost hidden" id="modalExtra">Save and new</button>
+      <button type="submit" class="solid" id="modalSave">Save</button>
+    </div>
+  </form>
+</div>
+<div id="review" class="modal hidden review-modal">
+  <form id="reviewForm" class="sheet">
+    <h2>Review import</h2>
+    <div id="reviewBody" class="fields sheet-body"></div>
+    <div class="row end sheet-footer">
+      <button type="button" class="ghost" id="reviewCancel">Cancel</button>
+      <button type="submit" class="solid" id="reviewApply">Apply</button>
+    </div>
+  </form>
+</div>
+<script>
+window.addEventListener("error", (event) => {
+  const view = document.getElementById("view");
+  if (view) view.textContent = "Page script failed: " + event.message;
+});
+</script>
+<script src="/web/app.js?v=144"></script>
+</body>
+</html>
