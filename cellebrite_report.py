@@ -116,6 +116,7 @@ def _split_tags(text: str) -> list[str]:
 
 
 def _file_kind(name: str) -> str:
+    """Last-resort kind from a file name's extension (UFDR / older reports with no type on the file)."""
     ext = (name or "").rsplit(".", 1)[-1].lower() if "." in (name or "") else ""
     for kind, exts in FILE_KINDS.items():
         if ext in exts:
@@ -123,8 +124,104 @@ def _file_kind(name: str) -> str:
     return "Other Files"
 
 
+# Portable-case files often have truncated or odd extensions; the report's own type is what counts (NEW-76).
+IMAGE_FORMATS = {"jpeg", "jpg", "png", "gif", "heic", "heif", "bmp", "webp", "tif", "tiff", "jfif", "raw", "ico"}
+VIDEO_FORMATS = {"mp4", "mov", "3gp", "avi", "mkv", "m4v", "wmv", "mpeg", "mpg"}
+KIND_FROM_LABEL = {
+    "image": "Images", "images": "Images", "picture": "Images", "pictures": "Images", "photo": "Images", "photos": "Images",
+    "video": "Videos", "videos": "Videos", "movie": "Videos", "movies": "Videos",
+    "audio": "Audio", "sound": "Audio",
+    "document": "Documents", "documents": "Documents",
+}
+# File metadata 'Tags' on a portable case is often just the kind (Image / Video), not an examiner tag.
+FILE_KIND_LABELS = set(KIND_FROM_LABEL) | {"file", "files", "other files", "data files"}
+ACCOUNT_PACKAGE_DIR = "accountpackage"
+
+
+def type_label(name: str) -> str:
+    """A report type or model name as the page shows it (Chat -> Chats, Images stays Images)."""
+    raw = (name or "").strip()
+    if not raw:
+        return ""
+    if raw in MODEL_NAMES:
+        return MODEL_NAMES[raw]
+    mapped = KIND_FROM_LABEL.get(raw.lower())
+    if mapped:
+        return mapped
+    return display_name(raw)
+
+
+def _is_file_kind_label(text: str) -> bool:
+    return (text or "").strip().lower() in FILE_KIND_LABELS
+
+
+def examiner_tags(parts) -> list[str]:
+    """Tag names the examiner applied, not the file-kind labels Physical Analyzer stores on some files."""
+    seen, out = set(), []
+    for part in parts or []:
+        tag = str(part or "").strip()
+        if not tag or _is_file_kind_label(tag) or tag.lower() in seen:
+            continue
+        seen.add(tag.lower())
+        out.append(tag)
+    return out
+
+
+def _split_html_tags(text: str) -> list[str]:
+    """HTML tagged-items cells join several tags with ', ' (a tag name itself may contain '/' or parentheses)."""
+    parts = [chunk.strip() for chunk in re.split(r"\s*,\s+|[;|\n]", text or "") if chunk.strip()]
+    return examiner_tags(parts)
+
+
+def file_kind_from_report(image_format: str = "", type_hint: str = "", path: str = "", name: str = "") -> str:
+    """Kind from the report's own type: imageFormat, a type/kind field, or a files/Image|Video path; extension last."""
+    fmt = (image_format or "").strip().lower()
+    if fmt in IMAGE_FORMATS or fmt in FILE_KINDS["Images"]:
+        return "Images"
+    if fmt in VIDEO_FORMATS or fmt in FILE_KINDS["Videos"]:
+        return "Videos"
+    hint = KIND_FROM_LABEL.get((type_hint or "").strip().lower())
+    if hint:
+        return hint
+    joined = f"{path or ''} {name or ''}".replace("\\", "/")
+    if re.search(r"(?:^|/)files/video(?:/|$)", joined, re.I):
+        return "Videos"
+    if re.search(r"(?:^|/)files/image(?:/|$)", joined, re.I):
+        return "Images"
+    return _file_kind(name or path)
+
+
+def _pa_version(pairs) -> str:
+    """Physical Analyzer / Reader version, not the report schema (reportVersion 8.5)."""
+    fallback = ""
+    for key, value in pairs or []:
+        found = re.search(r"\d+(?:\.\d+){1,3}", value or "")
+        if not found:
+            continue
+        label = re.sub(r"[\s_]+", " ", key or "").strip().lower()
+        if any(token in label for token in (
+            "physical analyzer", "ufed pa version", "pa version", "inseyets", "ufed reader", "cellebrite reader",
+        )):
+            return found.group(0)
+        if "projectversion" in label.replace(" ", "") and not fallback:
+            fallback = found.group(0)
+    return fallback
+
+
 def _version(text: str) -> str:
-    match = re.search(r"(?:Physical\s+Analyzer|Inseyets[.\s]*PA|Cellebrite\s+Reader|UFED\s+Reader|PA\s+version)[^\d\n]{0,30}(\d+(?:\.\d+){1,3})", text or "", re.I)
+    """PA / Reader version from a summary: on the same line, or the digits on the next line after the label."""
+    text = text or ""
+    match = re.search(
+        r"(?:Physical\s+Analyzer|Inseyets[.\s]*PA|Cellebrite\s+Reader|UFED\s+Reader|UFED_PA_Version|PA\s+version)"
+        r"[^\d\n]{0,40}(\d+(?:\.\d+){1,3})",
+        text, re.I,
+    )
+    if match:
+        return match.group(1)
+    match = re.search(
+        r"(?:Physical\s+Analyzer|UFED_PA_Version|Inseyets[.\s]*PA)[^\n]*\n\s*(\d+(?:\.\d+){1,3})",
+        text, re.I,
+    )
     return match.group(1) if match else ""
 
 
@@ -155,18 +252,28 @@ def finish(result: dict) -> dict:
 # ---------------------------------------------------------------- XML (report.xml / UFDR)
 def parse_report_xml(stream, path: str, fmt: str = "Cellebrite XML report") -> dict:
     """Streams a PA report.xml (it can be very large): counts the models of each decodedData modelType and the
-    tagged files by kind, collects tags, the case information, the source extractions and the PA version."""
+    tagged files by the report's own type, collects examiner tags (bookmarks plus per-file / per-model tags),
+    the case information, the source extractions and the Physical Analyzer version."""
     result = new_result(fmt, path)
     stack: list[str] = []
     model_type = ""
     model_depth = -1
+    model_id = ""
     model_tags: set[str] = set()
     section = ""
     in_file = False
     file_name = ""
+    file_id = ""
+    file_image_format = ""
+    file_type_hint = ""
+    file_local_path = ""
     file_tags: set[str] = set()
     seen_root = False
     meta_versions: list[tuple[str, str]] = []
+    entities: list[dict] = []
+    bookmarks: list[dict] = []
+    in_bookmark = False
+    bookmark: dict = {}
     try:
         for event, elem in ET.iterparse(stream, events=("start", "end")):
             name = _local(elem.tag)
@@ -184,6 +291,7 @@ def parse_report_xml(stream, path: str, fmt: str = "Cellebrite XML report") -> d
                     model_type = elem.get("type") or ""
                 elif name == "model" and model_type and model_depth < 0 and len(stack) >= 2 and stack[-2] == "modelType":
                     model_depth = len(stack)
+                    model_id = elem.get("id") or ""
                     model_tags = set()
                     for key in ("tags", "tag"):
                         model_tags.update(_split_tags(elem.get(key) or ""))
@@ -192,48 +300,84 @@ def parse_report_xml(stream, path: str, fmt: str = "Cellebrite XML report") -> d
                 elif name == "file" and "taggedFiles" in stack and not in_file:
                     in_file = True
                     file_name = elem.get("path") or elem.get("name") or ""
+                    file_id = elem.get("id") or ""
+                    file_image_format = elem.get("imageFormat") or elem.get("ImageFormat") or ""
+                    file_type_hint = ""
+                    file_local_path = ""
                     file_tags = set(_split_tags(elem.get("tags") or elem.get("tag") or ""))
+                elif name == "entityBookmark" and "entityBookmarks" in stack:
+                    in_bookmark = True
+                    bookmark = {"type": "", "guid": "", "tags": []}
                 continue
             # end
             text = (elem.text or "").strip()
+            # Only join children on small metadata/tag fields — never on a Chat/model tree (participant text).
+            if name in ("item", "field", "multiField", "value") or name.lower() in ("tag", "tags"):
+                joined = "".join(elem.itertext()).strip()
+            else:
+                joined = text
             if name == "extractionInfo":
                 result["extractions"].append({k: elem.get(k) or "" for k in ("name", "type", "deviceName", "fullName") if elem.get(k)})
-            elif name == "field" and "caseInformation" in stack[:-1]:
-                if elem.get("name") and text:
-                    result["case_info"][elem.get("name")] = text
-            elif name == "item" and section and not in_file and model_depth < 0:
+            elif in_bookmark and name in ("field", "multiField"):
                 key = elem.get("name") or ""
-                if key and text:
-                    if "version" in key.lower():
-                        meta_versions.append((key, text))
+                values = [(child.text or "").strip() for child in list(elem) if _local(child.tag) == "value" and (child.text or "").strip()]
+                if not values and joined:
+                    values = [joined]
+                if key == "EntityTypeName" and values:
+                    bookmark["type"] = values[0]
+                elif key == "EntityGuid" and values:
+                    bookmark["guid"] = values[0]
+                elif key.lower() in TAG_NAMES:
+                    bookmark.setdefault("tags", []).extend(values)
+            elif in_bookmark and name == "entityBookmark":
+                bookmarks.append(bookmark)
+                in_bookmark = False
+                bookmark = {}
+                elem.clear()
+            elif name == "field" and "caseInformation" in stack[:-1]:
+                if elem.get("name") and (text or joined):
+                    result["case_info"][elem.get("name")] = text or joined
+            elif name == "item" and section and not in_file and model_depth < 0 and not in_bookmark:
+                key = elem.get("name") or ""
+                value = text or joined
+                if key and value:
+                    if "version" in key.lower() or key.lower().endswith("_version") or "pa_version" in key.lower():
+                        meta_versions.append((key, value))
                     if section.lower() in ("device info", "extraction data", "additional fields") and len(result["device"]) < 60:
-                        result["device"].setdefault(key, text)
-            if model_depth > 0 and len(stack) > model_depth:
-                if name.lower() in ("tag", "tags") and text:
-                    model_tags.update(_split_tags(text))
+                        result["device"].setdefault(key, value)
+            if model_depth > 0 and len(stack) > model_depth and not in_bookmark:
+                if name.lower() in ("tag", "tags") and (text or joined):
+                    model_tags.update(_split_tags(text or joined))
                 if name == "field" and (elem.get("name") or "").lower() in TAG_NAMES:
-                    model_tags.update(_split_tags("".join(elem.itertext())))
-            if in_file and name == "item" and (elem.get("name") or "").lower() in TAG_NAMES and text:
-                file_tags.update(_split_tags(text))
-            if in_file and name.lower() in ("tag", "tags") and text:
-                file_tags.update(_split_tags(text))
+                    model_tags.update(_split_tags(joined or text))
+            if in_file and name == "item":
+                key = (elem.get("name") or "").strip()
+                value = text or joined
+                if key.lower() in TAG_NAMES and value:
+                    file_tags.update(_split_tags(value))
+                    if not file_type_hint and KIND_FROM_LABEL.get(value.strip().lower()):
+                        file_type_hint = value.strip()
+                elif key.lower() == "local path" and value:
+                    file_local_path = value
+                elif key.lower() == "imageformat" and value:
+                    file_image_format = file_image_format or value
+            if in_file and name.lower() in ("tag", "tags") and (text or joined):
+                file_tags.update(_split_tags(text or joined))
             if name == "model" and len(stack) == model_depth:
                 label = display_name(model_type)
                 result["counts"][label] = result["counts"].get(label, 0) + 1
-                for tag in model_tags:
-                    found = result["tags"].setdefault(label, {})
-                    found[tag] = found.get(tag, 0) + 1
+                entities.append({"id": model_id, "type": label, "tags": examiner_tags(model_tags)})
                 model_depth = -1
+                model_id = ""
                 elem.clear()
             elif name == "modelType":
                 model_type = ""
                 elem.clear()
             elif name == "file" and in_file and len(stack) and "taggedFiles" in stack[:-1] and stack.count("file") == 1:
-                kind = _file_kind(file_name)
+                hint = file_type_hint or next((t for t in file_tags if KIND_FROM_LABEL.get(t.lower())), "")
+                kind = file_kind_from_report(file_image_format, hint, file_local_path, file_name)
                 result["counts"][kind] = result["counts"].get(kind, 0) + 1
-                for tag in file_tags:
-                    found = result["tags"].setdefault(kind, {})
-                    found[tag] = found.get(tag, 0) + 1
+                entities.append({"id": file_id, "type": kind, "tags": examiner_tags(file_tags)})
                 in_file = False
                 elem.clear()
             elif name == "metadata":
@@ -243,12 +387,34 @@ def parse_report_xml(stream, path: str, fmt: str = "Cellebrite XML report") -> d
         if not seen_root:
             raise CellebriteReportError("This file is not a readable Cellebrite XML report.") from None
         result["warnings"].append(f"The XML report ends early or is damaged ({exc}); the counts are from the part that could be read.")
-    for key, value in meta_versions:
-        if re.search(r"physical|analyzer|\bpa\b|reader|inseyets", key, re.I) and re.search(r"\d+\.\d+", value):
-            result["version"] = re.search(r"\d+(?:\.\d+){1,3}", value).group(0)
-            break
+    result["version"] = _pa_version(meta_versions)
     result["meta_versions"] = dict(meta_versions[:12])
+    _tally_entity_tags(result, entities, bookmarks)
     return finish(result)
+
+
+def _tally_entity_tags(result: dict, entities: list, bookmarks: list) -> None:
+    """One tag tally per file or model: union of its own examiner tags and any bookmark that points at it."""
+    by_id = {rec["id"]: rec for rec in entities if rec.get("id")}
+    for rec in entities:
+        rec["tags"] = list(rec.get("tags") or [])
+    for bookmark in bookmarks:
+        guid = bookmark.get("guid") or ""
+        tags = examiner_tags(bookmark.get("tags"))
+        typ = type_label(bookmark.get("type") or "")
+        if guid and guid in by_id:
+            rec = by_id[guid]
+            rec["tags"] = examiner_tags(list(rec["tags"]) + tags)
+        elif typ and tags:
+            # A bookmark whose entity was not in this export still contributes its examiner tags.
+            for tag in tags:
+                found = result["tags"].setdefault(typ, {})
+                found[tag] = found.get(tag, 0) + 1
+    for rec in entities:
+        typ = rec.get("type") or ""
+        for tag in examiner_tags(rec.get("tags")):
+            found = result["tags"].setdefault(typ, {})
+            found[tag] = found.get(tag, 0) + 1
 
 
 def parse_ufdr(path: Path, display: str) -> dict:
@@ -363,12 +529,99 @@ def parse_pdf(path: Path, display: str) -> dict:
     return parse_summary_text(text, display, "Cellebrite PDF report")
 
 
+class _TaggedItemTables(HTMLParser):
+    """Top-level tables only: Type and Tags from each tagged-items summary table, never nested detail cells."""
+
+    def __init__(self):
+        super().__init__()
+        self.tables: list[list[list[tuple[str, str]]]] = []
+        self.table_depth = 0
+        self._table: list | None = None
+        self._row: list | None = None
+        self._cell: list | None = None
+        self._cell_tag = ""
+        self.skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.skip += 1
+        if tag == "table":
+            self.table_depth += 1
+            if self.table_depth == 1:
+                self._table = []
+                self._row = None
+                self._cell = None
+        elif self.table_depth == 1 and tag == "tr":
+            self._row = []
+        elif self.table_depth == 1 and tag in ("td", "th") and self._row is not None:
+            self._cell = []
+            self._cell_tag = tag
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.skip:
+            self.skip -= 1
+        if self.table_depth == 1 and tag in ("td", "th") and self._cell is not None and self._row is not None:
+            self._row.append((self._cell_tag, re.sub(r"[ \t]*[\n\r]+[ \t]*", " ", "".join(self._cell)).strip()))
+            self._cell = None
+        elif self.table_depth == 1 and tag == "tr" and self._row is not None:
+            if self._row:
+                self._table.append(self._row)
+            self._row = None
+        elif tag == "table" and self.table_depth:
+            if self.table_depth == 1 and self._table:
+                self.tables.append(self._table)
+            self.table_depth -= 1
+            if self.table_depth == 0:
+                self._table = None
+
+    def handle_data(self, data):
+        if not self.skip and self._cell is not None and self.table_depth == 1:
+            self._cell.append(data)
+
+
+def _html_tagged_item_tags(raw: bytes) -> dict:
+    """Examiner tags from each portable-case tagged-items table (Type + Tags columns only)."""
+    parser = _TaggedItemTables()
+    parser.feed(raw.decode("utf-8", "replace"))
+    tags: dict[str, dict[str, int]] = {}
+    for table in parser.tables:
+        if not table:
+            continue
+        headers = [text.lower() for _, text in table[0]]
+        if any(h in ("included in report", "total") for h in headers):
+            continue
+        try:
+            i_type = next(i for i, header in enumerate(headers) if header == "type")
+            i_tags = next(i for i, header in enumerate(headers) if header == "tags")
+        except StopIteration:
+            continue
+        for row in table[1:]:
+            cells = [text for _, text in row]
+            if i_type >= len(cells) or i_tags >= len(cells):
+                continue
+            typ = type_label(cells[i_type])
+            if not typ:
+                continue
+            for tag in _split_html_tags(cells[i_tags]):
+                found = tags.setdefault(typ, {})
+                found[tag] = found.get(tag, 0) + 1
+    return tags
+
+
 def parse_html(path: Path, display: str) -> dict:
     raw = path.read_bytes()
     text = html_text(raw)
     if not _looks_cellebrite(text) and not _looks_cellebrite(raw[:20000].decode("utf-8", "replace")):
         raise CellebriteReportError(f"{display} does not look like a Cellebrite report (no Cellebrite / Physical Analyzer name in it).")
-    return parse_summary_text(text, display, "Cellebrite HTML report")
+    result = parse_summary_text(text, display, "Cellebrite HTML report")
+    typed = _html_tagged_item_tags(raw)
+    if typed:
+        result["tags"] = typed
+        result["warnings"] = [w for w in result.get("warnings") or [] if "without their artifact types" not in w]
+        if "Tagged Items" in result.get("counts", {}) and "Tagged Items" not in typed:
+            result["counts"].pop("Tagged Items", None)
+        return finish(result)
+    return result
 
 
 # ---------------------------------------------------------------- Excel
@@ -443,20 +696,48 @@ def _sniff(path: Path) -> str:
     return "unknown"
 
 
+def _is_account_package(path: Path, root: Path) -> bool:
+    """The Account Package is not the portable case; skip it and its help PDF."""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = path.parts
+    if any(part.lower() == ACCOUNT_PACKAGE_DIR for part in parts):
+        return True
+    return "account package" in path.name.lower()
+
+
+def _is_report_xml(path: Path) -> bool:
+    name = path.name.lower()
+    return name == "report.xml" or name.endswith("_report.xml") or name.endswith(" report.xml")
+
+
 def _best_in_folder(folder: Path) -> Path:
     found: list[Path] = []
     for index, item in enumerate(folder.rglob("*")):
         if index > MAX_FOLDER_FILES * 10:
             break
-        if item.is_file() and item.suffix.lower() in (".ufdr", ".xml", ".xlsx", ".html", ".htm", ".pdf"):
-            found.append(item)
+        if not item.is_file() or item.suffix.lower() not in (".ufdr", ".xml", ".xlsx", ".html", ".htm", ".pdf"):
+            continue
+        if _is_account_package(item, folder):
+            continue
+        if item.suffix.lower() == ".xml" and not _is_report_xml(item):
+            continue
+        found.append(item)
         if len(found) >= MAX_FOLDER_FILES:
             break
     rank = {".ufdr": 0, ".xml": 1, ".xlsx": 2, ".html": 3, ".htm": 3, ".pdf": 4}
-    found = [p for p in found if p.suffix.lower() != ".xml" or p.name.lower() == "report.xml"]
     if not found:
-        raise CellebriteReportError(f"No Cellebrite report was found in {folder.name} (looked for a .ufdr, report.xml, .xlsx, .html or .pdf).")
-    found.sort(key=lambda p: (rank[p.suffix.lower()], len(p.parts), p.name.lower() not in ("report.html", "index.html", "report.pdf")))
+        raise CellebriteReportError(
+            f"No Cellebrite report was found in {folder.name} (looked for a .ufdr, report.xml, *_Report.xml, .xlsx, .html or .pdf)."
+        )
+
+    def sort_key(path: Path):
+        name = path.name.lower()
+        preferred = name in ("report.html", "index.html", "report.pdf", "report.xml") or name.endswith("_report.xml")
+        return (rank[path.suffix.lower()], 0 if preferred else 1, len(path.parts), name)
+
+    found.sort(key=sort_key)
     return found[0]
 
 

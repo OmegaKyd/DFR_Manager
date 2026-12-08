@@ -182,7 +182,11 @@ th[data-sort] { cursor: pointer; }
 .stat-row .legal-stat-note { align-self: center; max-width: 460px; margin: 0 0 0 4px; font-size: 12px; }  /* NEW-37 */
 .exam-types { width: max-content; min-width: 240px; }
 .exam-types table { width: auto; }
-.exam-types td:last-child { text-align: right; padding-left: 32px; }
+/* NEW-145: Type | Total | ICAC | Non-ICAC; ICAC / Non-ICAC columns use the same tints as the cards above */
+.exam-types th, .exam-types td { text-align: right; }
+.exam-types th:first-child, .exam-types td:first-child { text-align: left; }
+.exam-types th.col-icac, .exam-types td.col-icac { background: #f7d6d6; }
+.exam-types th.col-clear, .exam-types td.col-clear { background: #d7f0dc; }
 .modal, .setup { position: fixed; inset: 0; background: rgba(18, 24, 32, .45); display: grid; place-items: center; padding: 20px; }
 .review-modal { z-index: 30; }
 /* NEW-26: pinned dialog footer - only the body scrolls; the title and the Cancel/Save row stay in view. */
@@ -242,6 +246,8 @@ button, .solid, .ghost, a.solid { width: auto; justify-self: start; }
 [data-theme="dark"] .ghost { border-color: var(--line); }
 [data-theme="dark"] tr.case-icac, [data-theme="dark"] .card.case-icac, [data-theme="dark"] p.case-icac { background: #5a3030; color: #f8e8e8; }
 [data-theme="dark"] tr.case-clear, [data-theme="dark"] .card.case-clear, [data-theme="dark"] p.case-clear { background: #2d4a36; color: #e7f6ea; }
+[data-theme="dark"] .exam-types th.col-icac, [data-theme="dark"] .exam-types td.col-icac { background: #5a3030; color: #f8e8e8; }
+[data-theme="dark"] .exam-types th.col-clear, [data-theme="dark"] .exam-types td.col-clear { background: #2d4a36; color: #e7f6ea; }
 [data-theme="dark"] tr[data-toggle]:hover { background: #2a3a4c; }
 [data-theme="dark"] tr.selected-dfr, [data-theme="dark"] tr.selected-dfr:hover { background: #4a382b; }
 [data-theme="dark"] tr.expand-row td, [data-theme="dark"] .expand { background: #18222d; border-color: #5a4636; }
@@ -631,17 +637,17 @@ a.icon-btn { text-decoration: none; }
 .report-where-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
 /* NEW-78: filled-in state of the Pre-exam checklist / Forensic exam info buttons (a corner mark: no extra width). */
-.item-bar > button.fill-done, .item-bar > button.fill-partial, .exam-pane .sec-head .push > button.fill-done, .exam-pane .sec-head .push > button.fill-partial { position: relative; }
-.item-bar > button.fill-done, .exam-pane .sec-head .push > button.fill-done { background: #e7f6ea; border-color: #3f8f55; }
-.item-bar > button.fill-partial, .exam-pane .sec-head .push > button.fill-partial { background: #fff7ed; border-color: #e0b07a; }
-.item-bar .fill-mark, .exam-pane .sec-head .push .fill-mark { position: absolute; top: -6px; right: -6px; width: 15px; height: 15px; border-radius: 50%;
+.item-bar > button.fill-done, .item-bar > button.fill-partial, .checklist-head .push > button.fill-done, .checklist-head .push > button.fill-partial, .exam-pane .sec-head .push > button.fill-done, .exam-pane .sec-head .push > button.fill-partial { position: relative; }
+.item-bar > button.fill-done, .checklist-head .push > button.fill-done, .exam-pane .sec-head .push > button.fill-done { background: #e7f6ea; border-color: #3f8f55; }
+.item-bar > button.fill-partial, .checklist-head .push > button.fill-partial, .exam-pane .sec-head .push > button.fill-partial { background: #fff7ed; border-color: #e0b07a; }
+.item-bar .fill-mark, .checklist-head .push .fill-mark, .exam-pane .sec-head .push .fill-mark { position: absolute; top: -6px; right: -6px; width: 15px; height: 15px; border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center; pointer-events: none; }
-.item-bar .fill-done .fill-mark, .exam-pane .sec-head .push .fill-done .fill-mark { background: #3f8f55; color: #ffffff; }
-.item-bar .fill-partial .fill-mark, .exam-pane .sec-head .push .fill-partial .fill-mark { width: 9px; height: 9px; top: -4px; right: -4px; background: #c2410c; }
-[data-theme="dark"] .item-bar > button.fill-done, [data-theme="dark"] .exam-pane .sec-head .push > button.fill-done { background: #2d4a36; border-color: #6dca86; }
-[data-theme="dark"] .item-bar > button.fill-partial, [data-theme="dark"] .exam-pane .sec-head .push > button.fill-partial { background: #3b2412; border-color: #d7a06a; }
-[data-theme="dark"] .item-bar .fill-done .fill-mark, [data-theme="dark"] .exam-pane .sec-head .push .fill-done .fill-mark { background: #6dca86; color: #101820; }
-[data-theme="dark"] .item-bar .fill-partial .fill-mark, [data-theme="dark"] .exam-pane .sec-head .push .fill-partial .fill-mark { background: #fdba74; }
+.item-bar .fill-done .fill-mark, .checklist-head .push .fill-done .fill-mark, .exam-pane .sec-head .push .fill-done .fill-mark { background: #3f8f55; color: #ffffff; }
+.item-bar .fill-partial .fill-mark, .checklist-head .push .fill-partial .fill-mark, .exam-pane .sec-head .push .fill-partial .fill-mark { width: 9px; height: 9px; top: -4px; right: -4px; background: #c2410c; }
+[data-theme="dark"] .item-bar > button.fill-done, [data-theme="dark"] .checklist-head .push > button.fill-done, [data-theme="dark"] .exam-pane .sec-head .push > button.fill-done { background: #2d4a36; border-color: #6dca86; }
+[data-theme="dark"] .item-bar > button.fill-partial, [data-theme="dark"] .checklist-head .push > button.fill-partial, [data-theme="dark"] .exam-pane .sec-head .push > button.fill-partial { background: #3b2412; border-color: #d7a06a; }
+[data-theme="dark"] .item-bar .fill-done .fill-mark, [data-theme="dark"] .checklist-head .push .fill-done .fill-mark, [data-theme="dark"] .exam-pane .sec-head .push .fill-done .fill-mark { background: #6dca86; color: #101820; }
+[data-theme="dark"] .item-bar .fill-partial .fill-mark, [data-theme="dark"] .checklist-head .push .fill-partial .fill-mark, [data-theme="dark"] .exam-pane .sec-head .push .fill-partial .fill-mark { background: #fdba74; }
 
 /* NEW-76: the Cellebrite artifact list grows with its content and the sheet scrolls (a scrolling list at the end of the
    sheet's grid could get a 0 px row). */
@@ -745,6 +751,9 @@ body.on-case header h1 { display: none; }
 .pill.icac { background: color-mix(in srgb, #c0392b 14%, transparent); color: var(--icac); }
 [data-theme="dark"] .pill.icac { background: color-mix(in srgb, #e57368 22%, transparent); color: #f08a80; }
 .pill.nonicac { background: color-mix(in srgb, #3b6ea8 13%, transparent); color: var(--nonicac); }
+.pill.noexam { background: color-mix(in srgb, #d98a1c 18%, transparent); color: #b06d0b; }  /* NEW-134 */
+[data-theme="dark"] .pill.noexam { background: color-mix(in srgb, #d98a1c 26%, transparent); color: #f0b45a; }
+.custody-name-line { display: block; margin-top: 6px; }  /* NEW-133 */
 .pill.high { background: color-mix(in srgb, #d98a1c 18%, transparent); color: #b06d0b; }
 [data-theme="dark"] .pill.high { color: #f0b45a; }
 td .pill { font-size: 11px; }
@@ -827,8 +836,13 @@ th.sorted-desc::after { content: " \2193" !important; color: var(--accent); font
 .item-drawer.is-icac .ip-head { box-shadow: inset 0 3px 0 var(--icac); }
 .item-drawer.is-nonicac .ip-head { box-shadow: inset 0 3px 0 var(--nonicac); }
 html.panel-open main { padding-right: 580px; }
-html.panel-open .evidence-table tr > :nth-child(3), html.panel-open .evidence-table tr > :nth-child(5),
-html.panel-open .evidence-table tr > :nth-child(6), html.panel-open .evidence-table tr > :nth-child(8) { display: none; }
+/* NEW-107 (1.0.24): with the item panel open the Evidence table keeps Owner, Type, Extraction volume (and Role / Priority on
+   the Evidence page): compact cells, long text cut with an ellipsis (the full text is the cell's tooltip). Only the
+   row's action buttons give way (the exam status circle stays). */
+html.panel-open .evidence-table th, html.panel-open .evidence-table td { padding-left: 7px; padding-right: 7px; }
+html.panel-open .evidence-table td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
+html.panel-open .evidence-table td.model-cell { max-width: 190px; }
+html.panel-open .evidence-table td.row-actions-cell { max-width: none; overflow: visible; }
 html.panel-open .evidence-table .row-actions > :not(.exam-status) { display: none; }
 html.panel-open .global-search { display: none; }
 .ip-head { padding: 16px 20px 10px; border-bottom: 1px solid var(--gline); }
@@ -963,6 +977,11 @@ button.ibtn, a.ibtn, .ghost.ibtn, .solid.ibtn, button.icon-btn, a.icon-btn, butt
 .exam-pane .exam-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .exam-pane .exam-facts > div:first-child { grid-column: 1 / -1; }
 .exam-pane button[disabled] { opacity: .55; cursor: not-allowed; }
+/* NEW-131 (1.0.31): the Pre-exam checklist at the top of the Extractions tab keeps the Exam tab's look */
+.checklist-head .exam-state { color: var(--muted); font-size: 12px; }
+.checklist-head { margin-top: 2px; }
+.checklist-head button[disabled] { opacity: .55; cursor: not-allowed; }
+.checklist-head .push, .exam-pane .sec-head .push { display: flex; align-items: center; gap: 10px; }  /* NEW-134 */
 /* NEW-99: values kept in the Edit item form for fields the device type has no box for */
 .kept-fields { border: 1px dashed var(--gline); border-radius: 8px; padding: 8px 12px 10px; margin-top: 10px; }
 .kept-fields > h3 { margin: 0 0 2px; font-size: 13px; }
@@ -980,3 +999,132 @@ button.ibtn, a.ibtn, .ghost.ibtn, .solid.ibtn, button.icon-btn, a.icon-btn, butt
 .legal-table tr.legal-set-member .tree-elbow::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; border-left: 2px solid var(--accent); }
 .legal-table tr.legal-set-member .tree-elbow::after { content: ""; position: absolute; left: 0; top: 50%; width: 14px; border-top: 2px solid var(--accent); }
 .legal-table tr.legal-set-member.legal-set-last .tree-elbow::before { bottom: 50%; }
+
+/* NEW-104 (1.0.24): Add file folder picker */
+.folder-sheet { width: min(560px, calc(100vw - 40px)); }
+.folder-tree { max-height: 320px; overflow: auto; border: 1px solid var(--gline); border-radius: 8px; padding: 4px 0; background: var(--soft); }
+.folder-row { display: flex; align-items: center; gap: 6px; padding-top: 3px; padding-bottom: 3px; padding-right: 8px; margin: 0; font-size: 13.5px; cursor: pointer; }
+.folder-row:hover { background: var(--row-hover); }
+.folder-row input { margin: 0; width: auto; }
+.folder-row svg { flex: none; color: var(--muted); }
+.folder-new { display: flex; align-items: flex-end; gap: 8px; margin-top: 10px; }
+.folder-new label { flex: 1; margin: 0; }
+/* NEW-105 (1.0.24): Passcodes page */
+.passcode-tools-bar input[type="search"] { min-width: 280px; }
+.passcode-tools-bar .chips { margin: 0; }
+.passcode-table td.pc-code { font-family: Consolas, "DejaVu Sans Mono", monospace; white-space: nowrap; }
+.passcode-table .pc-reused { margin-left: 6px; font-family: Arial, sans-serif; background: color-mix(in srgb, var(--icac) 14%, var(--panel)); color: var(--ink); }
+.passcode-table td { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.passcode-table tr.pc-owner th { text-align: left; }
+.passcode-tools { margin-top: 8px; }
+/* NEW-106 (1.0.24): Dashboard month cards */
+.month-stats { margin-bottom: 14px; }
+.month-card .box-head { display: flex; align-items: baseline; gap: 10px; }
+.month-card .box-head .help { margin: 0; }
+.ms-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 12px; margin-top: 8px; }
+.ms-cell { padding: 6px 10px; border: 1px solid var(--gline); border-radius: 8px; background: var(--soft); }
+.ms-cell.case-icac { box-shadow: inset 3px 0 0 var(--icac); }
+.ms-cell.case-clear { box-shadow: inset 3px 0 0 var(--nonicac); }
+.ms-cell em { display: block; font-style: normal; font-size: 11px; font-weight: 600; color: var(--muted); }
+.ms-cell strong { font-size: 20px; margin-right: 6px; }
+.ms-delta { font-size: 11.5px; color: var(--muted); }
+.ms-delta.up { color: var(--nonicac); } .ms-delta.down { color: var(--icac); }
+/* NEW-109 (1.0.24): source media line on an extraction card */
+.acq-media { align-items: center; }
+.acq-media .link-btn { margin-left: auto; font-size: 12px; }
+.acq-media .media-same, .acq-media .media-differs { font-size: 11.5px; margin: 0; } /* NEW-118 */
+.acq-media .media-differs { color: var(--danger); }
+
+/* NEW-110 (1.0.25): single custody transaction - clickable history rows, the transaction dialog, the print preview layer */
+.custody-row { cursor: pointer; }
+.custody-row:hover td, .custody-row:focus td { background: var(--row-hover); }
+.custody-row:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.custody-txn-count { white-space: nowrap; }
+.txn-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; border: 1px solid var(--line); border-radius: 6px; margin: 0 0 8px; }
+.txn-facts > div { padding: 5px 8px; border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 1px; }
+.txn-facts > div:first-child { border-left: 0; }
+.txn-facts .help { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.txn-preview { z-index: 35; }
+.txn-preview .sheet { width: min(980px, 96vw); max-width: 96vw; }
+.txn-preview h2 { margin: 0 16px 8px; }
+/* NEW-111: synced evidence list */
+.sync-fields { margin-top: 6px; }
+#syncError { margin: 4px 0 0; }
+/* NEW-114 (1.0.27): next DFR number and skipped numbers above the Evidence list (NEW-98 compact spacing) */
+.dfr-status { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; margin: 10px 0 0; font-size: 13px; line-height: 1.35; }
+#view > .dfr-status + .toolbar { margin-top: 6px; }
+.dfr-status .help { font-size: 12px; margin-right: 4px; }
+.dfr-status .dfr-gap { font-variant-numeric: tabular-nums; }
+/* NEW-116 (1.0.27): Export / Import items */
+.items-transfer .mini-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.items-transfer .mini-table th, .items-transfer .mini-table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--gline); vertical-align: top; }
+.items-transfer .items-preview tr.conflict td { background: var(--soft); }
+.items-transfer .items-preview select { width: auto; }
+.items-transfer .dfr-conflict { color: var(--ink); font-weight: 600; }
+
+/* NEW-127 (1.0.29): Print on the right of the case header; the Print dialog (pick + order) */
+.casehead-print { margin-left: auto; align-self: center; }
+.print-pick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+.print-sources { max-height: 46vh; overflow-y: auto; padding-right: 4px; }
+.print-group h4, .print-order h4 { margin: 6px 0 4px; font-size: 13px; }
+.print-group .check-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
+.print-group .check-line > input { flex: none; }
+.print-group .check-line > span { flex: 1 1 0; min-width: 0; }
+.print-group .print-off { color: var(--muted); }
+.print-note { flex-basis: 100%; margin-left: 22px; }
+.print-order-list { list-style: none; margin: 0; padding: 0; max-height: 46vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; min-height: 60px; }
+.print-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-bottom: 1px solid var(--line); background: var(--panel); cursor: grab; }
+.print-row:last-child { border-bottom: 0; }
+.print-row .print-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.print-row small { flex: none; }
+.print-row.dragging { opacity: .5; }
+.print-row.drop-here { box-shadow: inset 0 2px 0 var(--accent); }
+.print-moves { display: inline-flex; gap: 2px; flex: none; }
+.drag-grip { color: var(--muted); letter-spacing: -2px; flex: none; }
+.print-export { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; }
+/* NEW-126: a file's name opens the original file (default program), styled as a link */
+.file-open { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 2px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.file-open:hover, .file-open:focus-visible { color: var(--accent); text-decoration-color: currentColor; }
+/* NEW-124 / NEW-125: custody transaction tools, corrected records and the corrections list */
+.txn-tools { gap: 8px; margin-top: 6px; }
+.custody-edited { font-size: 11px; padding: 0 5px; border-radius: 6px; border: 1px solid var(--danger); color: var(--danger); margin-left: 4px; }
+.custody-corrections { margin-top: 14px; }
+.custody-corrections h3 { font-size: 14px; margin: 0 0 6px; }
+.corr-confirm { margin-top: 8px; color: var(--danger); font-weight: 600; }
+#modalSave.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+/* NEW-128: Upload on the Chain of custody group (Files tab) */
+.files-table tr.file-group th .custody-upload, .file-group-title .custody-upload { margin-left: 8px; padding: 2px 8px; min-height: 0; font-size: 11px; letter-spacing: 0; text-transform: none; vertical-align: middle; }
+.custody-upload svg { width: 13px; height: 13px; }
+.files-table tr.file-group-note td { padding: 6px 4px; border-bottom: 1px solid var(--line); }
+.file-group-block > .help { margin: 0 0 8px; }
+.log-path { display: block; word-break: break-all; white-space: pre-wrap; }  /* NEW-139: a broken imaging log link */
+.file-fix { margin-left: 4px; white-space: nowrap; }  /* NEW-142: Relocate / Remove From List on a missing file */
+
+
+/* NEW-146 / NEW-147: clickable Stats cards, Exam Types cells, right-side records slide-out, Back button */
+.head-nav { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#navBack { flex: none; padding: 3px 10px; font-size: 12.5px; font-weight: 600; }
+.card.stat.stat-link, .exam-types td.stat-link { cursor: pointer; }
+.card.stat.stat-link:hover, .card.stat.stat-link:focus-visible { box-shadow: 0 0 0 2px var(--accent); outline: none; }
+.exam-types td.stat-link:hover, .exam-types td.stat-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.stats-backdrop { position: fixed; inset: 0; z-index: 5; background: rgba(8, 12, 18, .45); }
+.stats-backdrop.hidden { display: none; }
+.stats-drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 100vw); z-index: 6; display: flex; flex-direction: column;
+  background: var(--panel); color: var(--ink); border-left: 1px solid var(--gline); box-shadow: -14px 0 36px rgba(0,0,0,.45); }
+.stats-drawer.hidden { display: none; }
+.stats-drawer-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; border-bottom: 1px solid var(--gline); flex: none; }
+.stats-drawer-head h2 { margin: 0; font-size: 17px; font-weight: 700; flex: 1; }
+.stats-drawer-head .ip-close { margin-left: auto; }
+.stats-drawer-body { overflow: auto; padding: 0; flex: 1; }
+.stats-drawer-table { width: 100%; border: 0; border-radius: 0; }
+.stats-drawer-table th, .stats-drawer-table td { font-size: 13px; padding: 8px 10px; white-space: nowrap; overflow-wrap: normal; }
+.stats-drawer-table td:nth-child(2) { white-space: normal; overflow-wrap: anywhere; }  /* Title or Make / Model may wrap */
+
+.stats-drawer-table tr.stat-jump { cursor: pointer; }
+.stats-drawer-table tr.stat-jump:hover td { background: var(--row-hover); }
+.stats-drawer-table tr.case-icac, .stats-drawer-table tr.case-icac > td { background: #f7d6d6; box-shadow: none; }
+.stats-drawer-table tr.case-clear, .stats-drawer-table tr.case-clear > td { background: #d7f0dc; box-shadow: none; }
+[data-theme="dark"] .stats-drawer-table tr.case-icac, [data-theme="dark"] .stats-drawer-table tr.case-icac > td { background: #5a3030; color: #f8e8e8; box-shadow: none; }
+[data-theme="dark"] .stats-drawer-table tr.case-clear, [data-theme="dark"] .stats-drawer-table tr.case-clear > td { background: #2d4a36; color: #e7f6ea; box-shadow: none; }
+[data-theme="dark"] .stats-drawer-table tr.stat-jump:hover td { filter: brightness(1.08); }
+[data-theme="dark"] .stats-backdrop { background: rgba(0, 0, 0, .55); }

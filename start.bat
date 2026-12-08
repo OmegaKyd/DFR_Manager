@@ -1,5 +1,5 @@
 @echo off
-title DFR Manager 1.0.23
+title DFR Manager 1.0.34
 cd /d "%~dp0"
 rem NEW-30: data and logs live in %LOCALAPPDATA%\DFR Manager (or data\ here when portable.txt exists).
 set "LOGDIR=%LOCALAPPDATA%\DFR Manager"

@@ -236,6 +236,8 @@ TOKEN_HELP = {
     "Report_Software": "Software used for the Digital Report",
     "Report_Article": "a / an chosen from the Digital Report software name",
     "SW_Date": "Search warrant service date (Case Agent)",
+    "DFR_Intake_Date": "Date of the Intake custody record for this item's DFR number",
+    "Intake_ReleaseOfficer": "The releasing person (the From side) of that Intake record",
     "article": "a / an chosen from the manufacturer",
     "device_manufacturer": "Mobile device manufacturer",
     "device_model": "Mobile device model",

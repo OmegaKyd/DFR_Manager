@@ -724,6 +724,28 @@ def parse_computer_log(text: str) -> dict:
     }
 
 
+MEDIA_LOG_SOFTWARE = ("TX1", "FTK Imager", "X-Ways", "Digital Collector")  # NEW-109
+LOG_TEXT_LIMIT = 200_000  # NEW-139: characters of a linked imaging log pasted into the report (a log is normally a few KB)
+
+
+def log_text(text: str) -> str:
+    """NEW-139 (1.0.32): an imaging log as it is pasted into the report's IMAGE ACQUISITION LOG: no byte-order mark,
+    Windows / old Mac line ends made plain line breaks, trailing spaces and blank lines at the ends dropped, the lines
+    themselves (and their indentation) kept as they are. Control characters other than tab are removed (Word cannot
+    hold them). A very long log is cut at LOG_TEXT_LIMIT with a note."""
+    body = (text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    body = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", body)
+    lines = [line.rstrip() for line in body.split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    body = "\n".join(lines)
+    if len(body) > LOG_TEXT_LIMIT:
+        body = body[:LOG_TEXT_LIMIT].rsplit("\n", 1)[0] + "\n[Log shortened: the full log is longer than DFR Manager keeps for the report.]"
+    return body
+
+
 def parse_extraction(filename: str, raw: bytes) -> dict:
     name = (filename or "").lower()
     if name.endswith(".pdf"):
@@ -735,9 +757,21 @@ def parse_extraction(filename: str, raw: bytes) -> dict:
         parsed = parse_ufd(decode_text(raw))
     else:
         parsed = parse_computer_log(decode_text(raw))
+        # NEW-139 (1.0.32): an imaging log (TX1, FTK Imager, X-Ways, Digital Collector) is linked to the extraction (its
+        # folder and file name) and read again at Write report for the IMAGE ACQUISITION LOG; it is never stored.
+        parsed["is_log"] = True
     parsed["filename"] = filename
     device = parsed.get("device") or {}
     amount, scale = parsed.get("acquisition_size") or device.get("size_text") or "", parsed.get("acquisition_scale") or device.get("size_scale") or "GB"
+    # NEW-109 (1.0.24): a computer imaging log (TX1, FTK Imager, X-Ways, Digital Collector) names the drive or media
+    # that was imaged, not the laptop or desktop it came out of. Its make / model / serial go to the extraction's
+    # 'Source media model' / 'Source media serial' and never to the item's device make, model or serial.
+    media = {}
+    if parsed.get("software") in MEDIA_LOG_SOFTWARE:
+        media = {"model": " ".join(part for part in (device.get("brand") or "", device.get("model") or "") if part).strip(),
+                 "serial": device.get("unique_id") or ""}
+        device = {key: value for key, value in device.items() if key not in ("brand", "model", "unique_id")}
+    parsed["media"] = media
     parsed["fields"] = [
         {"label": "Date", "target": "extraction", "id": "acqDate", "value": parsed.get("acquire_date") or ""},
         {"label": "Software", "target": "extraction", "id": "software", "value": parsed.get("software") or ""},
@@ -750,6 +784,8 @@ def parse_extraction(filename: str, raw: bytes) -> dict:
         {"label": "Scale", "target": "extraction", "id": "scale", "value": scale if amount else ""},
         # NEW-70: where the TX1 wrote the image (Image Destination: Location + Folder).
         {"label": "Original extraction path", "target": "extraction", "id": "original", "value": parsed.get("original_path") or ""},
+        {"label": "Source media model", "target": "extraction", "id": "mediaModel", "value": media.get("model") or ""},
+        {"label": "Source media serial", "target": "extraction", "id": "mediaSerial", "value": media.get("serial") or ""},
         {"label": "Make", "target": "evidence", "key": "make", "value": device.get("brand") or ""},
         {"label": "Model", "target": "evidence", "key": "model", "value": device.get("model") or ""},
         {"label": "Device serial", "target": "evidence", "key": "serial", "value": device.get("unique_id") or ""},

@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
-title DFR Manager 1.0.23
-echo Running DFR Manager 1.0.23 in this window so any error stays on screen.
+title DFR Manager 1.0.34
+echo Running DFR Manager 1.0.34 in this window so any error stays on screen.
 echo Close this window, or press Ctrl+C, to stop the desk.
 echo.
 

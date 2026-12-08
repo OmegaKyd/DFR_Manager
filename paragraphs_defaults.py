@@ -1,3 +1,5 @@
+import re
+
 """Factory paragraph text for each report type."""
 
 DEFAULT_PARAGRAPHS = {'mobile_full': {'one_a': '\n'
@@ -625,3 +627,81 @@ DEFAULT_PARAGRAPHS = {'mobile_full': {'one_a': '\n'
 # paragraph. Reuse the PC Full Case Agent openings for the portable flow.
 for _key in ("one_a_computer", "one_a_loose", "one_a_storage"):
     DEFAULT_PARAGRAPHS["pc_portable"].setdefault(_key, DEFAULT_PARAGRAPHS["pc_full"][_key])
+
+
+# ---------------------------------------------------------------- NEW-136 / NEW-137 (1.0.33)
+# Snapshot the previous factory openings (1.0.32 wording) so saved paragraphs.json that still
+# hold that text can be treated as unmodified and pick up the new defaults. Then apply the new
+# Agency Assist openings and drop the Case Agent "authorized by a search warrant" sentence.
+
+_WARRANT_AUTH = re.compile(
+    r"\s*A forensic examination of the (?:source device|\"\{source_device\}\") was authorized by a search warrant\."
+)
+
+def without_warrant_authorization(text: str) -> str:
+    """NEW-137: drop the Case Agent closing sentence that said a search warrant authorized the exam."""
+    cleaned = _WARRANT_AUTH.sub("", text or "")
+    cleaned = re.sub(r"[ \t]+\.", ".", cleaned)
+    cleaned = re.sub(r"[ \t]+(\n|$)", r"\1", cleaned)
+    return cleaned
+
+
+LEGACY_FACTORY_OPENINGS = {
+    (kind, key): text
+    for kind, paras in DEFAULT_PARAGRAPHS.items()
+    for key, text in paras.items()
+    if key.startswith("one_")
+}
+
+_MOBILE_AGENCY_ASSIST = (
+    "\nOn {Request_Date}, I, {Examiner_Title} {Examiner_Name}, with the "
+    "{Examiner_Agency} ({Examiner_Agency_Abbr}), received a request for a forensic "
+    "examination from {Request_Title} {Request_Officer} with the {Request_Agency} "
+    "({Request_Agency_Abbr}). On {DFR_Intake_Date} I was provided this particular "
+    "device, {article} {device_manufacturer} {device_model} by {Intake_ReleaseOfficer}. "
+    "This particular device, which I was advised this device belongs to {Device_Owner}, "
+    "will be referred to as the source device throughout the remainder of this report."
+)
+
+_PC_AGENCY = {
+    "one_b_computer": (
+        "\nOn {Request_Date}, I, {Examiner_Title} {Examiner_Name}, with the "
+        "{Examiner_Agency} ({Examiner_Agency_Abbr}), received a request for a forensic "
+        "examination from {Request_Title} {Request_Officer} with the {Request_Agency} "
+        "({Request_Agency_Abbr}). On {DFR_Intake_Date} I was provided this particular "
+        "device, {article} {device_PCMan} {device_PCMod}, containing a {device_capacity} "
+        "{hd_make} {hd_model} hard drive by {Intake_ReleaseOfficer}. This particular device, "
+        "which I was advised this device belongs to {Device_Owner}, will be referred to as "
+        'the "{source_device}" throughout the remainder of this report.'
+    ),
+    "one_b_loose": (
+        "\nOn {Request_Date}, I, {Examiner_Title} {Examiner_Name}, with the "
+        "{Examiner_Agency} ({Examiner_Agency_Abbr}), received a request for a forensic "
+        "examination from {Request_Title} {Request_Officer} with the {Request_Agency} "
+        "({Request_Agency_Abbr}). On {DFR_Intake_Date} I was provided this particular "
+        "device, a {device_capacity} {device_PCMan} {device_PCMod} hard drive by "
+        "{Intake_ReleaseOfficer}. This particular device, which I was advised this device "
+        "belongs to {Device_Owner}, will be referred to as the \"{source_device}\" throughout "
+        "the remainder of this report."
+    ),
+    "one_b_storage": (
+        "\nOn {Request_Date}, I, {Examiner_Title} {Examiner_Name}, with the "
+        "{Examiner_Agency} ({Examiner_Agency_Abbr}), received a request for a forensic "
+        "examination from {Request_Title} {Request_Officer} with the {Request_Agency} "
+        "({Request_Agency_Abbr}). On {DFR_Intake_Date} I was provided this particular "
+        "device, a {device_capacity} {device_PCMan} {device_PCMod} {device_type} by "
+        "{Intake_ReleaseOfficer}. This particular device, which I was advised this device "
+        "belongs to {Device_Owner}, will be referred to as the \"{source_device}\" throughout "
+        "the remainder of this report."
+    ),
+}
+
+DEFAULT_PARAGRAPHS["mobile_full"]["one_b"] = _MOBILE_AGENCY_ASSIST
+DEFAULT_PARAGRAPHS["mobile_portable"]["one_a"] = _MOBILE_AGENCY_ASSIST
+for _kind in ("pc_full", "pc_portable"):
+    for _key, _text in _PC_AGENCY.items():
+        DEFAULT_PARAGRAPHS[_kind][_key] = _text
+
+for _paras in DEFAULT_PARAGRAPHS.values():
+    for _key, _text in list(_paras.items()):
+        _paras[_key] = without_warrant_authorization(_text)

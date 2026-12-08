@@ -32,12 +32,13 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import openpyxl
 
 import dfrstats
+import item_text  # NEW-117
 import fpr_export
 import report_engine as _report_engine
 import report_photos
 import thumbs
 import upgrade_safety as upgrade
-from acquisition_import import parse_extraction
+from acquisition_import import parse_extraction, decode_text, log_text as clean_log_text
 from axiom_html_report import expand_media_tags, parse_axiom_report
 from cellebrite_report import CellebriteReportError, parse_cellebrite_report  # NEW-76
 import window_state  # NEW-77
@@ -56,7 +57,7 @@ from report_engine import (
 )
 
 APP_NAME = "DFR Manager"  # NEW-32: "Beta" dropped from the name; the version is shown in its place
-APP_VERSION = "1.0.23"  # NEW-99..103 release (item panel Details per device type, fixed top buttons, Exam tab, collapsible linked Legal Docs sets, TX1 / FTK Imager / X-Ways named extraction software; no schema change; 1.0.22 was NEW-98, compact spacing; 1.0.21 was NEW-97, schema 20: linked search warrant sets, Documents folder layout; 1.0.20 was NEW-94..96, schema 19: item folder names; 1.0.19 was NEW-93, the UI redesign, schema 18 unchanged; 1.0.18 was NEW-89..92: schema 18 case templates, pre-write check, global search, shortcuts; 1.0.17 was NEW-85..88) (1.0.14 was NEW-71..75, 1.0.13 was NEW-61..70, 1.0.12 was NEW-59/60, 1.0.11 was NEW-57/58, 1.0.10 was NEW-56, 1.0.9 was NEW-52..55, 1.0.8 was NEW-48..51, 1.0.7 was NEW-47, 1.0.6 was NEW-45/46, 1.0.5 was NEW-40..44, 1.0.4 was NEW-39, 1.0.3 was NEW-38, 1.0.2 was NEW-37, 1.0.1 was NEW-36) (NEW-33: 1.0.0 was the first release under the new name); update packages must be newer
+APP_VERSION = "1.0.34"  # NEW-144, NEW-145, NEW-146, NEW-147 release (schema 28: case_status_audit, the case close / reopen history). Earlier: 1.0.33 was NEW-76, 136, 137, 143 (schema 27 unchanged: acquisitions log_file / log_source, the imaging log link); 1.0.31 was NEW-131..135 (schema 26: evidence no_exam, No Exam Conducted); 1.0.30 was NEW-129..130 (schema 25 unchanged: custody form files deleted / renamed on the Files tab, logged; Title Case labels); 1.0.29 was NEW-123..128 (schema 25: custody corrections log); 1.0.28 was NEW-118..122 (schema 24: extraction source media merged into the item's Hard drive model / serial); 1.0.27 was NEW-113..117 (schema 23: item import log); NEW-112 release (Excel evidence list: a sheet per DFR year; no schema change; 1.0.25 was NEW-110/111, schema 22: custody transaction id; single custody transaction form, synced Excel evidence list; 1.0.24 was NEW-104..109, schema 21: passcode history, extraction source media model / serial; case file folder picker, dashboard month stats, compact item panel columns, full Details; 1.0.23 was NEW-99..103: item panel Details per device type, fixed top buttons, Exam tab, collapsible linked Legal Docs sets, TX1 / FTK Imager / X-Ways named extraction software; no schema change; 1.0.22 was NEW-98, compact spacing; 1.0.21 was NEW-97, schema 20: linked search warrant sets, Documents folder layout; 1.0.20 was NEW-94..96, schema 19: item folder names; 1.0.19 was NEW-93, the UI redesign, schema 18 unchanged; 1.0.18 was NEW-89..92: schema 18 case templates, pre-write check, global search, shortcuts; 1.0.17 was NEW-85..88) (1.0.14 was NEW-71..75, 1.0.13 was NEW-61..70, 1.0.12 was NEW-59/60, 1.0.11 was NEW-57/58, 1.0.10 was NEW-56, 1.0.9 was NEW-52..55, 1.0.8 was NEW-48..51, 1.0.7 was NEW-47, 1.0.6 was NEW-45/46, 1.0.5 was NEW-40..44, 1.0.4 was NEW-39, 1.0.3 was NEW-38, 1.0.2 was NEW-37, 1.0.1 was NEW-36) (NEW-33: 1.0.0 was the first release under the new name); update packages must be newer
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 # NEW-33: every install is new, so no earlier per-user folder name is looked for (data: %LOCALAPPDATA%\DFR Manager).
 PREVIOUS_NAMES = ()
@@ -607,6 +608,111 @@ def extraction_list(conn, evidence_id: int) -> list:
     return sorted(rows, key=lambda acq: ((acq["acquire_date"] or "")[:10] or "9999", acq["id"]))  # stored ISO
 
 
+# NEW-118 (1.0.28): the source media model / serial an imaging log names are the item's own Hard drive fields, not a
+# second copy. A computer (CPU) keeps them on its first drive (Edit item > Hard drive > Drive model / Drive serial); a
+# storage device is the media itself, so its own Model / Serial. An extraction only keeps its own media_model /
+# media_serial when the item already has a different value there (never overwritten silently; logged to
+# media-sync.log) or when the item type has no such field (phones, Other). The page always shows the item's value.
+MEDIA_FIELDS = (("media_model", "model"), ("media_serial", "serial"))
+
+
+def media_target(evidence_type: str) -> str:
+    """'drive' (CPU: the first drive row), 'item' (Storage Device: the item's own model / serial) or '' (no such field)."""
+    return "drive" if evidence_type == "CPU" else "item" if evidence_type in ("Storage Device", "Loose Drive") else ""
+
+
+def _media_norm(value) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def _media_same(value, current, make="") -> bool:
+    """The same drive: equal ignoring case and spacing, or the log's 'Brand Model' against the item's make + model."""
+    a, b = _media_norm(value), _media_norm(current)
+    return bool(a) and (a == b or (bool(make) and a == _media_norm(f"{make} {current}")))
+
+
+def media_target_values(conn, evidence) -> dict:
+    """The item's Hard drive model / serial for the extraction cards: {"kind", "model", "serial", "make"}."""
+    kind = media_target(evidence["evidence_type"] or "")
+    if kind == "drive":
+        drive = conn.execute("SELECT * FROM drives WHERE evidence_id = ? ORDER BY id LIMIT 1", (evidence["id"],)).fetchone()
+        return {"kind": kind, "model": drive["model"] if drive else "", "serial": drive["serial"] if drive else "", "make": drive["make"] if drive else ""}
+    if kind == "item":
+        return {"kind": kind, "model": evidence["model"] or "", "serial": evidence["serial"] or "", "make": evidence["make"] or ""}
+    return {"kind": "", "model": "", "serial": "", "make": ""}
+
+
+def log_media_sync(entry: dict) -> None:
+    """NEW-118: one line per source media value kept on the extraction because the item already had a different one."""
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        with open(DATA / "media-sync.log", "a", encoding="utf-8") as log:
+            log.write(json.dumps(dict({"at": now()}, **entry), ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def link_media(conn, acq_id: int, values: dict, edit: bool = False) -> None:
+    """NEW-118: store an extraction's source media model / serial (only the keys given) in the item's Hard drive fields.
+    A new extraction (edit=False) fills blanks only: a value the item already has differently stays on the item and the
+    log's value is kept on the extraction (and logged). Editing (edit=True) the linked value edits the item's field;
+    editing a kept (different) value edits the extraction's copy, merged into the item when it now matches or the item
+    field is blank."""
+    acq = conn.execute("SELECT * FROM acquisitions WHERE id = ?", (acq_id,)).fetchone()
+    evidence = conn.execute("SELECT * FROM evidence WHERE id = ?", (acq["evidence_id"],)).fetchone() if acq else None
+    if not evidence:
+        return
+    kind = media_target(evidence["evidence_type"] or "")
+    for key, field in MEDIA_FIELDS:
+        if key not in values:
+            continue
+        value = " ".join(str(values.get(key) or "").split())
+        if not kind:
+            conn.execute(f"UPDATE acquisitions SET {key} = ? WHERE id = ?", (value, acq_id))
+            continue
+        target = media_target_values(conn, evidence)
+        current, own = target[field], (acq[key] or "").strip()
+        kept = bool(own) and bool(current) and not _media_same(own, current, target["make"])
+        if edit and not kept:
+            store, own_after = value, ""
+        elif not value:
+            store, own_after = None, ""
+        elif not current:
+            store, own_after = value, ""
+        elif _media_same(value, current, target["make"]):
+            store, own_after = None, ""
+        else:
+            store, own_after = None, value
+            if not edit:
+                log_media_sync({"evidence_id": evidence["id"], "evidence_number": evidence["evidence_number"], "acquisition_id": acq_id,
+                                "field": field, "item_value": current, "extraction_value": value, "kept": "item value; extraction keeps its own"})
+        if store is not None and store != current:
+            if kind == "item":
+                conn.execute(f"UPDATE evidence SET {field} = ? WHERE id = ?", (store, evidence["id"]))
+            else:
+                drive = conn.execute("SELECT id FROM drives WHERE evidence_id = ? ORDER BY id LIMIT 1", (evidence["id"],)).fetchone()
+                if drive:
+                    conn.execute(f"UPDATE drives SET {field} = ? WHERE id = ?", (store, drive["id"]))
+                elif store:
+                    conn.execute(f"INSERT INTO drives(evidence_id, {field}) VALUES(?, ?)", (evidence["id"], store))
+            evidence = conn.execute("SELECT * FROM evidence WHERE id = ?", (evidence["id"],)).fetchone()
+        conn.execute(f"UPDATE acquisitions SET {key} = ? WHERE id = ?", (own_after, acq_id))
+
+
+def media_view(conn, evidence, acquisitions: list) -> None:
+    """NEW-118: each extraction card shows the item's Hard drive model / serial (one field). media_own_* is the
+    extraction's own kept value when it differs from the item's; media_linked names where the value lives."""
+    target = media_target_values(conn, evidence)
+    for acq in acquisitions:
+        acq["media_linked"] = target["kind"]
+        for key, field in MEDIA_FIELDS:
+            own = (acq.get(key) or "").strip()
+            acq[key.replace("media_", "media_own_")] = own
+            acq[key.replace("media_", "item_drive_")] = target[field]
+            if target["kind"] and not own:
+                acq[key] = target[field]
+
+
 def effective_volume(conn, row) -> tuple[str, str]:
     """Volume used for stats and exports. A CPU with no item volume counts its drives."""
     volume = str(row["volume"] or "").strip()
@@ -638,6 +744,10 @@ class NotFound(Exception):
     """An id in the request does not exist (answered with 404)."""
 
 
+class OutsideCase(Exception):
+    """NEW-126: a file outside the case folder is never opened from the Files tab."""
+
+
 class MissingPackage(Exception):
     """An optional Python package is not installed (answered with 503 and how to install it)."""
 
@@ -662,6 +772,15 @@ def custody_pdf_builder():
     return build_custody_pdf
 
 
+def transaction_pdf_builder():
+    """NEW-110: the single custody transaction form (reportlab, loaded on first print)."""
+    try:
+        from custody_pdf import build_transaction_pdf
+    except ImportError as exc:
+        raise MissingPackage(REPORTLAB_MISSING) from exc
+    return build_transaction_pdf
+
+
 REPORT_WARNINGS: dict[str, list] = {"last": []}
 EXPORT_NOTES: dict[str, list] = {"fpr": []}
 
@@ -684,7 +803,7 @@ def check_paragraph(text: str) -> None:
         raise ValueError("Unknown field token(s): " + ", ".join("{" + name + "}" for name in unknown) + ". Pick tokens from the list.")
 
 
-DOWNLOAD_RE = re.compile(r"(DFR|FPR)-[\w\-]+\.xlsx|DFR-Manager(?:-Beta)?-backup-[\w\-]+\.zip|Custody-[\w\-]+\.pdf|DFR-stats-[\w\-]+\.dfrstats")
+DOWNLOAD_RE = re.compile(r"(DFR|FPR)-[\w\-]+\.xlsx|DFR-Manager(?:-Beta)?-backup-[\w\-]+\.zip|Custody-[\w\-]+\.pdf|Print-[\w\-]+\.pdf|DFR-stats-[\w\-]+\.dfrstats|DFR-Items-[\w\-]+\.dfritems")  # NEW-116: .dfritems
 
 
 def download_target(name: str) -> Path:
@@ -759,6 +878,149 @@ def acquisition_summary(acq: dict) -> str:
     return "\n".join(lines)
 
 
+LOG_SOURCES = {"original": "original_path", "working": "working_path"}  # NEW-139
+LOG_READ_LIMIT = 8 * 1024 * 1024  # NEW-139: bytes read from a linked log (clean_log_text then keeps 200,000 characters)
+
+
+class LogLinkBroken(Exception):
+    """NEW-139: one or more extractions' linked imaging logs cannot be read when the report is written."""
+
+    def __init__(self, broken: list):
+        names = "; ".join(f"{row['label']}: {row['path']}" for row in broken)
+        super().__init__(f"The link to the imaging log is broken ({names}). Reconnect it, use the short summary, or cancel.")
+        self.broken = broken
+
+
+def log_link_path(acq) -> str:
+    """NEW-139: where an extraction's imaging log is: the Original or Working copy extraction path it was read from,
+    plus the log's file name. '' when no log is linked (or the chosen path is empty)."""
+    acq = dict(acq or {})
+    name = Path(str(acq.get("log_file") or "").replace("\\", "/")).name
+    column = LOG_SOURCES.get(acq.get("log_source") or "")
+    folder = str(acq.get(column) or "").strip() if column else ""
+    if not name or not column:
+        return ""
+    if not folder:
+        return name  # the folder was cleared: broken (no folder)
+    return str(Path(folder) / name)
+
+
+def read_linked_log(acq) -> tuple[str, str]:
+    """NEW-139 (1.0.32): the linked imaging log read fresh from its folder at Write report: (text, problem). The text is
+    the whole log as in the file (hashes too), cleaned only of the byte-order mark, CR and control characters; nothing
+    is stored. problem is a plain reason when the folder or file is missing, unreadable or empty (drive not mounted)."""
+    acq = dict(acq or {})
+    path = log_link_path(acq)
+    if not path:
+        return "", ""
+    column = LOG_SOURCES.get(acq.get("log_source") or "")
+    if not str(acq.get(column) or "").strip():
+        return "", "The extraction path the log was linked to is empty."
+    target = Path(path)
+    try:
+        if not target.parent.is_dir():
+            return "", "The folder is not there (moved, renamed, or a drive or network share that is not connected)."
+        if not target.is_file():
+            return "", "The log file is not in that folder (moved, renamed or deleted)."
+        with open(target, "rb") as handle:
+            raw = handle.read(LOG_READ_LIMIT)
+    except OSError as exc:
+        return "", f"The log could not be read ({exc.strerror or exc.__class__.__name__})."
+    text = clean_log_text(decode_text(raw))
+    if not text.strip():
+        return "", "The log file is empty."
+    return text, ""
+
+
+def acquisition_log(acq, linked: dict | None = None) -> str:
+    """NEW-139 (1.0.32): what an extraction puts in the report's IMAGE ACQUISITION LOG: its linked imaging log, read
+    fresh (linked: {acq id: text} read by report_file), else the short Tool / Date / Type / Size summary (no log
+    linked: typed extractions, phones, extractions saved before 1.0.32; or the examiner chose the summary)."""
+    if not acq:
+        return ""
+    text = (linked or {}).get(dict(acq).get("id")) or ""
+    return text if text.strip() else acquisition_summary(acq)
+
+
+def linked_logs(every: list, summary_ids) -> dict:
+    """NEW-139: {acq id: log text} for the extractions with a linked log; LogLinkBroken lists the ones that cannot be
+    read, unless the examiner chose the summary for them (summary_ids) for this report."""
+    skip = {int(value) for value in (summary_ids or []) if str(value).isdigit()}
+    texts, broken = {}, []
+    for acq in every:
+        acq = dict(acq)
+        if acq["id"] in skip or not log_link_path(acq):
+            continue
+        text, problem = read_linked_log(acq)
+        if problem:
+            tool = " ".join(part for part in (acq.get("software") or "", acq.get("software_version") or "") if part) or "Extraction"
+            broken.append({"id": acq["id"], "label": f"{tool}{', ' + mdy(acq['acquire_date']) if acq.get('acquire_date') else ''}",
+                           "path": log_link_path(acq), "file": Path(str(acq.get("log_file") or "")).name, "source": acq.get("log_source") or "",
+                           "folder": acq.get(LOG_SOURCES.get(acq.get("log_source") or "", "")) or "", "reason": problem})
+        else:
+            texts[acq["id"]] = text
+    if broken:
+        raise LogLinkBroken(broken)
+    return texts
+
+
+def find_log(folder: str, name: str, sha256: str = "") -> dict:
+    """NEW-139: is the log just read (its file name, and the SHA-256 of what was read) in this folder?"""
+    folder = clean_location(folder)
+    name = Path(str(name or "").replace("\\", "/")).name
+    if not folder or not name:
+        return {"found": False, "reason": "Choose the folder that holds the log."}
+    target = Path(folder) / name
+    try:
+        if not Path(folder).is_dir():
+            return {"found": False, "folder": folder, "reason": f"{folder} is not there or is not a folder."}
+        if not target.is_file():
+            return {"found": False, "folder": folder, "reason": f"{name} is not in {folder}."}
+        if sha256:
+            digest = hashlib.sha256()
+            with open(target, "rb") as handle:
+                for block in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(block)
+            if digest.hexdigest() != str(sha256).lower():
+                return {"found": False, "folder": folder, "reason": f"{name} in {folder} is a different file from the log that was read."}
+    except OSError as exc:
+        return {"found": False, "folder": folder, "reason": f"{target} could not be read ({exc.strerror or exc.__class__.__name__})."}
+    return {"found": True, "folder": folder, "file": name, "path": str(target)}
+
+
+def relink_log(conn, acq_id: int, payload: dict) -> dict:
+    """NEW-139: reconnect an extraction's imaging log: a log file (its folder becomes the Original / Working copy path
+    the log is linked to, its name the log file) or a folder holding the same file name. Checked before saving."""
+    acq = conn.execute("SELECT * FROM acquisitions WHERE id = ?", (acq_id,)).fetchone()
+    if not acq:
+        raise NotFound("Extraction not found.")
+    source = payload.get("source") or acq["log_source"] or "original"
+    if source not in LOG_SOURCES:
+        raise ValueError("Choose the Original or the Working copy extraction path.")
+    chosen = clean_location(payload.get("path"))
+    if not chosen:
+        raise ValueError("Choose the log file or the folder that holds it.")
+    path = Path(chosen)
+    if path.is_dir():
+        folder, name = chosen, Path(str(payload.get("file") or acq["log_file"] or "").replace("\\", "/")).name
+    else:
+        folder, name = str(path.parent), path.name
+    found = find_log(folder, name)
+    if not found["found"]:
+        raise ValueError(found["reason"] + " The link was not changed.")
+    conn.execute(f"UPDATE acquisitions SET {LOG_SOURCES[source]} = ?, log_file = ?, log_source = ? WHERE id = ?", (found["folder"], name, source, acq_id))
+    return dict(conn.execute("SELECT * FROM acquisitions WHERE id = ?", (acq_id,)).fetchone())
+
+
+def clean_log_link(payload: dict) -> tuple[str, str]:
+    """NEW-139: the log file name (no folder part) and its source ('original' / 'working', '' for none) sent by the page."""
+    name = Path(str(payload.get("log_file") or "").replace("\\", "/")).name.strip()
+    source = str(payload.get("log_source") or "").strip()
+    if source and source not in LOG_SOURCES:
+        raise ValueError("The log source must be the Original or the Working copy extraction path.")
+    return (name, source) if name and source else ("", "")
+
+
 def mdy(value: str) -> str:
     match = re.match(r"(\d{4})-(\d{2})-(\d{2})", value or "")
     return f"{int(match.group(2))}/{int(match.group(3))}/{match.group(1)}" if match else (value or "")
@@ -770,6 +1032,8 @@ def friendly_error(exc: Exception) -> tuple[int, str]:
         return 404, str(exc) or "That item was not found."
     if isinstance(exc, MissingPackage):
         return 503, str(exc)
+    if isinstance(exc, OutsideCase):
+        return 403, str(exc)
     if isinstance(exc, sqlite3.IntegrityError):
         text = str(exc)
         if "cases.case_number" in text:
@@ -832,7 +1096,7 @@ def connect() -> sqlite3.Connection:
             try:
                 named = normalize_extraction_software(_db)  # NEW-103
                 if named:
-                    print(f"Named the extraction software of {named} extraction(s) (TX1 / FTK Imager / X-Ways).")
+                    print(f"Named the extraction software of {named} extraction(s) (TX1 / FTK Imager / X-Ways / Digital Collector).")
             except Exception:
                 pass  # never blocks the start
             try:
@@ -848,7 +1112,7 @@ def connect() -> sqlite3.Connection:
 # upgraded the old ad-hoc way (no schema_version table) pass through unchanged and only get the version recorded.
 # One-time jobs (the CVIP backfill, seeding the Settings lists) are migrations, so they run once, not on every start.
 PROTECTED_TABLES = ("settings", "cases", "evidence", "drives", "acquisitions", "custody", "files", "audits", "audit_items", "tasks", "legal_docs",
-                    "officer_contacts", "case_templates", "legal_sets")
+                    "officer_contacts", "case_templates", "legal_sets", "passcodes", "item_imports", "custody_audit", "case_status_audit")
 
 
 class _rows:
@@ -1155,6 +1419,150 @@ def _m20_new97(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS legal_docs_set ON legal_docs(set_id)")
 
 
+def _m21_new105_109(conn):
+    """NEW-105 (1.0.24): passcode history (passcodes table; entries tied to an owner and optionally a case / item).
+    The passcodes already typed on items (evidence.password and the encryption passwords) are not copied: the list
+    reads them from the items, so nothing is entered twice. NEW-109: acquisitions.media_model / media_serial, the drive
+    or media named in a computer imaging log (never the device's own make / model / serial). Idempotent."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS passcodes (
+      id INTEGER PRIMARY KEY,
+      owner TEXT DEFAULT '',
+      passcode TEXT DEFAULT '',
+      kind TEXT DEFAULT 'PIN',
+      source TEXT DEFAULT 'Owner provided',
+      case_id INTEGER REFERENCES cases(id) ON DELETE SET NULL,
+      evidence_id INTEGER REFERENCES evidence(id) ON DELETE SET NULL,
+      device TEXT DEFAULT '',
+      entry_date TEXT DEFAULT '',
+      notes TEXT DEFAULT '',
+      created TEXT NOT NULL,
+      updated TEXT NOT NULL
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS passcodes_owner ON passcodes(owner)")
+    for column in ("media_model", "media_serial"):
+        upgrade.add_column(conn, "acquisitions", column, "TEXT DEFAULT ''")
+
+
+def _m22_new110(conn):
+    """NEW-110 (1.0.25): custody.txn_id groups the entries logged together (one intake / transfer / release / return of
+    several items), so a transaction prints later with all of its items. Existing entries are grouped only when it is
+    safe: same action, date, from / to name and agency, notes and the same logged-at second, on items of the same case,
+    each item once. Every other entry stands alone (its own id). Nothing else is changed. Idempotent."""
+    upgrade.add_column(conn, "custody", "txn_id", "TEXT DEFAULT ''")
+    rows = conn.execute(
+        "SELECT c.id, c.evidence_id, c.action, c.at, c.from_person, c.from_agency, c.to_person, c.to_agency, c.notes, c.created, e.case_id "
+        "FROM custody c LEFT JOIN evidence e ON e.id = c.evidence_id WHERE COALESCE(c.txn_id, '') = '' ORDER BY c.id").fetchall()
+    groups: dict = {}
+    for row in rows:
+        key = tuple("" if value is None else str(value) for value in (row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9], row[10]))
+        groups.setdefault(key, []).append((row[0], row[1]))
+    for key, members in groups.items():
+        evidence_ids = [member[1] for member in members]
+        if not key[7] or len(set(evidence_ids)) != len(evidence_ids):  # no logged-at time, or an item twice: not safe
+            for member_id, _ in members:
+                conn.execute("UPDATE custody SET txn_id = ? WHERE id = ?", (f"m{member_id}", member_id))
+            continue
+        txn = f"m{min(member[0] for member in members)}"
+        conn.executemany("UPDATE custody SET txn_id = ? WHERE id = ?", [(txn, member_id) for member_id, _ in members])
+    conn.execute("CREATE INDEX IF NOT EXISTS custody_txn ON custody(txn_id)")
+
+
+def _m23_new116(conn):
+    """NEW-116 (1.0.27): the log of item imports (Evidence > Export/Import). New table only. Idempotent."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS item_imports (
+      id INTEGER PRIMARY KEY,
+      at TEXT NOT NULL,
+      file_name TEXT DEFAULT '',
+      source TEXT DEFAULT '',
+      source_version TEXT DEFAULT '',
+      exported TEXT DEFAULT '',
+      items_imported INTEGER DEFAULT 0,
+      items_skipped INTEGER DEFAULT 0,
+      custody_added INTEGER DEFAULT 0,
+      cases_created INTEGER DEFAULT 0,
+      details TEXT DEFAULT ''
+    )""")
+
+
+def _m24_new118(conn):
+    """NEW-118 (1.0.28): an extraction's source media model / serial is the item's Hard drive model / serial (a computer's
+    first drive; a storage device's own model / serial). Existing values are merged, nothing is lost: a blank item field
+    is filled from the extraction (oldest extraction first); a matching value is kept once (on the item); a different
+    value stays on the extraction (and is logged to media-sync.log); the item's own value is never overwritten. Phones /
+    Other keep theirs on the extraction. No table changes. Idempotent."""
+    saved_factory = conn.row_factory
+    conn.row_factory = sqlite3.Row
+    try:
+        _merge_media(conn)
+    finally:
+        conn.row_factory = saved_factory
+
+
+def _merge_media(conn, evidence_id: int | None = None):
+    """NEW-118: merge the extractions' own source media values into the item's Hard drive fields (fill blanks only)."""
+    rows = conn.execute(
+        "SELECT a.id, a.media_model, a.media_serial FROM acquisitions a JOIN evidence e ON e.id = a.evidence_id "
+        "WHERE e.evidence_type IN ('CPU', 'Storage Device', 'Loose Drive') AND (COALESCE(a.media_model, '') != '' OR COALESCE(a.media_serial, '') != '') "
+        + ("AND a.evidence_id = ? " if evidence_id else "")
+        + "ORDER BY a.evidence_id, COALESCE(NULLIF(substr(a.acquire_date, 1, 10), ''), '9999'), a.id", (evidence_id,) if evidence_id else ()).fetchall()
+    for row in rows:
+        values = {"media_model": row["media_model"] or "", "media_serial": row["media_serial"] or ""}
+        conn.execute("UPDATE acquisitions SET media_model = '', media_serial = '' WHERE id = ?", (row["id"],))
+        link_media(conn, row["id"], values)
+
+
+def _m27_new139(conn):
+    """NEW-139 (1.0.32): where an extraction's imaging log is (TX1, FTK Imager, X-Ways, Digital Collector): log_source
+    says whether its folder is the extraction's Original or Working copy path (the existing columns hold the folder) and
+    log_file is its file name. The log itself is never stored; Write report reads it from there. Existing extractions
+    have no link and keep the short summary. Idempotent."""
+    upgrade.add_column(conn, "acquisitions", "log_file", "TEXT DEFAULT ''")
+    upgrade.add_column(conn, "acquisitions", "log_source", "TEXT DEFAULT ''")
+
+
+def _m26_new134(conn):
+    """NEW-134 (1.0.31): a 'No exam conducted' flag on the evidence item (the examiner extracted the data and passed it
+    to another examiner for processing), stored like NEW-87's no_extraction. Existing items stay unticked. Idempotent."""
+    upgrade.add_column(conn, "evidence", "no_exam", "INTEGER DEFAULT 0")
+
+
+def _m25_new125(conn):
+    """NEW-125 (1.0.29): the custody corrections log. Editing or removing a custody record keeps its original values,
+    the reason and the time here (and in custody-audit.log). New table only. Idempotent."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS custody_audit (
+      id INTEGER PRIMARY KEY,
+      at TEXT NOT NULL,
+      op TEXT NOT NULL,
+      custody_id INTEGER,
+      txn_id TEXT DEFAULT '',
+      evidence_id INTEGER,
+      case_id INTEGER,
+      evidence_number TEXT DEFAULT '',
+      reason TEXT DEFAULT '',
+      before_json TEXT DEFAULT '{}',
+      after_json TEXT DEFAULT '',
+      app_version TEXT DEFAULT ''
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS custody_audit_evidence ON custody_audit(evidence_id)")
+
+
+def _m28_new144(conn):
+    """NEW-144 (1.0.34): the case close / reopen history (who, when, why). New table only; existing cases need no
+    backfill (their earlier closes have no history). Idempotent."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS case_status_audit (
+      id INTEGER PRIMARY KEY,
+      at TEXT NOT NULL,
+      op TEXT NOT NULL,
+      case_id INTEGER,
+      case_number TEXT DEFAULT '',
+      reason TEXT DEFAULT '',
+      closed_on TEXT DEFAULT '',
+      examiner TEXT DEFAULT '',
+      app_version TEXT DEFAULT ''
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS case_status_audit_case ON case_status_audit(case_id)")
+
+
 DESK_MIGRATIONS = [
     (1, "baseline tables", _m1_baseline),
     (2, "evidence: agency number, card scale, warrant served, data returned", _m2_evidence_columns),
@@ -1176,6 +1584,14 @@ DESK_MIGRATIONS = [
     (18, "NEW-90: case templates + case_template_id; NEW-91 search indexes", _m18_new90),
     (19, "NEW-96: evidence folder name (existing items keep theirs)", _m19_new96),
     (20, "NEW-97: linked search warrant sets (existing records stay standalone)", _m20_new97),
+    (21, "NEW-105: passcode history; NEW-109: extraction source media model / serial", _m21_new105_109),
+    (22, "NEW-110: custody transaction id (entries logged together; existing ones grouped only when safe)", _m22_new110),
+    (23, "NEW-116: item import log", _m23_new116),
+    (24, "NEW-118: extraction source media merged into the item's Hard drive model / serial (blanks filled, differences kept)", _m24_new118),
+    (25, "NEW-125: custody corrections log (edited / removed custody records keep their original values and the reason)", _m25_new125),
+    (26, "NEW-134: evidence no_exam (No exam conducted)", _m26_new134),
+    (27, "NEW-139: extraction imaging log link (file name; Original or Working copy path)", _m27_new139),
+    (28, "NEW-144: case close / reopen history (case_status_audit)", _m28_new144),
 ]
 SCHEMA_VERSION = upgrade.latest_version(DESK_MIGRATIONS)
 
@@ -1221,13 +1637,24 @@ def cvip_state(conn, case_id: int) -> str:
     return "done" if task["done"] else "open"
 
 
-def first_intake(conn, evidence_id: int) -> str:
-    """NEW-36: the item's first chain-of-custody 'Intake' action date (the date the examiner entered, not logged-at)."""
-    row = conn.execute(
-        "SELECT at FROM custody WHERE evidence_id = ? AND lower(trim(action)) = 'intake' AND COALESCE(at, '') != '' ORDER BY at, created, id LIMIT 1",
+def first_intake_row(conn, evidence_id: int):
+    """The item's first chain-of-custody Intake record (by the date the examiner entered, then created, then id)."""
+    return conn.execute(
+        "SELECT at, from_person, from_agency FROM custody WHERE evidence_id = ? AND lower(trim(action)) = 'intake' AND COALESCE(at, '') != '' ORDER BY at, created, id LIMIT 1",
         (evidence_id,),
     ).fetchone()
+
+
+def first_intake(conn, evidence_id: int) -> str:
+    """NEW-36: the item's first chain-of-custody 'Intake' action date (the date the examiner entered, not logged-at)."""
+    row = first_intake_row(conn, evidence_id)
     return (row["at"] or "")[:10] if row else ""
+
+
+def first_intake_officer(conn, evidence_id: int) -> str:
+    """NEW-136: the From / releasing person on that same Intake record for this item."""
+    row = first_intake_row(conn, evidence_id)
+    return ((row["from_person"] or "").strip() if row else "")
 
 
 CASE_AGENT_ROLES = {"investigator", "case agent"}
@@ -1872,7 +2299,7 @@ def stored_path(conn, value: str) -> Path:
 
 # NEW-103 (1.0.23): TX1 (Tableau TX1), FTK Imager and X-Ways Forensics are named extraction software choices. The
 # stored names are the ones the log reader writes and report_engine._software_name recognises.
-NAMED_EXTRACTION_SOFTWARE = ("TX1", "FTK Imager", "X-Ways")
+NAMED_EXTRACTION_SOFTWARE = ("TX1", "FTK Imager", "X-Ways", "Digital Collector")  # NEW-109 (1.0.24): + Digital Collector
 
 
 def canonical_extraction_software(text: str) -> str:
@@ -1880,6 +2307,8 @@ def canonical_extraction_software(text: str) -> str:
     else unchanged (GrayKey and Cellebrite names are left alone, as report_engine checks them first)."""
     name = (text or "").strip()
     low = name.lower()
+    if re.search(r"digital\s*collector", low):  # NEW-109: 'Cellebrite Digital Collector' is the named Digital Collector
+        return "Digital Collector"
     if not name or "graykey" in low or "gray key" in low or "cellebrite" in low or "ufed" in low:
         return name
     if re.search(r"\btx1\b", low) or "tableau" in low:
@@ -1888,6 +2317,8 @@ def canonical_extraction_software(text: str) -> str:
         return "FTK Imager"
     if re.search(r"x-?ways", low):
         return "X-Ways"
+    if re.search(r"digital\s*collector", low):  # NEW-109 ('Cellebrite Digital Collector' is caught by 'cellebrite' above)
+        return "Digital Collector"
     return name
 
 
@@ -2009,7 +2440,7 @@ LEGAL_STAT_TYPES = {"search_warrants": "Search Warrant", "subpoenas": "Subpoena"
 LEGAL_STAT_ROLES = ("Investigator", "Assisting")  # NEW-83: both roles; a case has one role, so it is never counted twice. Blank is still excluded
 
 
-def legal_stats(conn, year: str = "", month: str = "") -> dict:
+def legal_stats(conn, year: str = "", month: str = "", through_day: str = "") -> dict:
     """NEW-37 / NEW-83: Stats > Search Warrants / Subpoenas. Counts Legal Docs records of exactly type 'Search Warrant'
     (not Affidavit, Verified Inventory or Return) and 'Subpoena' on cases whose Role is Investigator or Assisting
     (NEW-83; a case has only one role, so the same case is never counted twice), dated by the record's user-entered
@@ -2019,10 +2450,14 @@ def legal_stats(conn, year: str = "", month: str = "") -> dict:
     out = {key: 0 for key in LEGAL_STAT_TYPES}
     out.update({"undated": {key: 0 for key in LEGAL_STAT_TYPES}, "roles_counted": list(LEGAL_STAT_ROLES)})
     marks = ",".join("?" * len(LEGAL_STAT_ROLES))
-    rows = conn.execute(f"""SELECT l.record_type, COALESCE(l.record_date, '') AS record_date FROM legal_docs l JOIN cases c ON c.id = l.case_id
-                            WHERE l.record_type IN (?, ?) AND c.examiner_role IN ({marks})""",
+    rows = conn.execute(f"""SELECT l.id, l.case_id, c.case_number, l.record_type, l.record_name,
+                                   COALESCE(l.record_date, '') AS record_date
+                            FROM legal_docs l JOIN cases c ON c.id = l.case_id
+                            WHERE l.record_type IN (?, ?) AND c.examiner_role IN ({marks})
+                            ORDER BY COALESCE(l.record_date, ''), c.case_number, l.id""",
                         (*LEGAL_STAT_TYPES.values(), *LEGAL_STAT_ROLES)).fetchall()
     keys = {value: key for key, value in LEGAL_STAT_TYPES.items()}
+    records = []
     for row in rows:
         key, stamp = keys[row["record_type"]], row["record_date"] or ""
         if not stamp:
@@ -2031,8 +2466,153 @@ def legal_stats(conn, year: str = "", month: str = "") -> dict:
                 continue
         elif (year and stamp[:4] != year) or (month and stamp[5:7] != month):
             continue
+        elif through_day and stamp[8:10] > str(through_day).zfill(2):  # NEW-106: month to date / same point last month
+            continue
         out[key] += 1
+        records.append({"id": row["id"], "case_id": row["case_id"], "case_number": row["case_number"] or "",
+                        "record_type": row["record_type"] or "", "record_name": row["record_name"] or "",
+                        "record_date": stamp})
+    out["records"] = records
     return out
+
+
+# ---------------- NEW-104: the folder a loose case file goes into ----------------
+def case_subfolders(conn, case, depth: int = 4) -> list[str]:
+    """NEW-104: the case folder's subfolders ('Documents', 'Documents/Search Warrants/SW 1', '26-0101-1 Apple iPhone',
+    ...) as relative paths with '/', sorted, for the Add file folder picker. Documents is always offered (made on use)."""
+    root = case_path(conn, case)
+    found = {DOCS}
+    if root.is_dir():
+        def walk(folder: Path, rel: str, level: int):
+            if level > depth:
+                return
+            try:
+                children = sorted((p for p in folder.iterdir() if p.is_dir() and not p.name.startswith(".")), key=lambda p: p.name.casefold())
+            except OSError:
+                return
+            for child in children:
+                sub = f"{rel}/{child.name}" if rel else child.name
+                found.add(sub)
+                walk(child, sub, level + 1)
+        walk(root, "", 1)
+    return sorted(found, key=lambda text: [part.casefold() for part in text.split("/")])
+
+
+def upload_subfolder(conn, case, raw) -> Path:
+    """NEW-104: where a loose file added on the Files tab is saved. raw is the picked folder relative to the case folder
+    ('Documents', 'Documents\\Subpoenas', a new name...); '.' is the case folder itself. The page always sends the
+    folder picked (Documents is preselected); a request without one (older scripts / tests) keeps the old place, the
+    case folder. Names are made Windows-safe and the result always stays inside the case folder."""
+    root = case_folder(conn, case)
+    if raw is None:
+        return root
+    text = unquote(str(raw))
+    if text.strip() in ("", ".", "/", "\\"):
+        return root
+    rel = clean_subfolder(text) or DOCS
+    folder = inside(root, root.joinpath(*rel.split("/")))
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+# ---------------- NEW-105: passcode history ----------------
+PASSCODE_KINDS = ["PIN", "Pattern", "Password", "Alphanumeric", "Biometric note", "Other"]
+PASSCODE_SOURCES = ["Owner provided", "Found in extraction", "Brute force / GrayKey", "Other"]
+ITEM_PASSCODE_FIELDS = (("password", "Device passcode"), ("encrypt_password", "Encryption password"), ("decrypt_password", "Decryption password"))
+
+
+def _guess_kind(text: str) -> str:
+    value = (text or "").strip()
+    if re.fullmatch(r"\d{4,8}", value):
+        return "PIN"
+    if re.fullmatch(r"[1-9](?:[-,\s]?[1-9]){3,8}", value) and not value.isdigit():
+        return "Pattern"
+    if re.search(r"[A-Za-z]", value) and re.search(r"\d", value):
+        return "Alphanumeric"
+    return "Password"
+
+
+# NEW-113 (1.0.27): values typed where there is no passcode ('None', 'Unknown', 'N/A', ...) are not passcodes: the
+# Passcodes page leaves them out (the stored values are kept as typed).
+NOT_A_PASSCODE = {"none", "unknown", "unk", "n/a", "na", "n.a", "not applicable", "not known", "no passcode", "no password",
+                  "no pin", "no code", "nil", "null", "-", "--", "---", "?", "??"}
+
+
+def not_a_passcode(value) -> bool:
+    text = re.sub(r"\s+", " ", str(value or "")).strip().strip(".").strip().lower()
+    return not text or text in NOT_A_PASSCODE
+
+
+def passcode_rows(conn) -> list[dict]:
+    """NEW-105: every passcode the desk knows, newest first. Entries saved on the Passcodes page (origin 'entry') plus
+    the passcodes typed on items (origin 'item': the Password box of Add / Edit evidence, a drive's password and the
+    encryption passwords), read live from the items so nothing is typed twice. Each row says on how many other
+    devices the same passcode is used (case-sensitive, trimmed)."""
+    rows = []
+    for row in conn.execute("""SELECT p.*, c.case_number, e.evidence_number, e.make, e.model, e.case_id AS item_case
+                               FROM passcodes p LEFT JOIN evidence e ON e.id = p.evidence_id
+                               LEFT JOIN cases c ON c.id = COALESCE(p.case_id, e.case_id) ORDER BY p.id DESC"""):
+        rows.append({"id": row["id"], "origin": "entry", "owner": row["owner"] or "", "passcode": row["passcode"] or "",
+                     "kind": row["kind"] or "", "source": row["source"] or "", "case_id": row["case_id"] or row["item_case"],
+                     "case_number": row["case_number"] or "", "evidence_id": row["evidence_id"], "evidence_number": row["evidence_number"] or "",
+                     "device": row["device"] or " ".join(part for part in (row["make"] or "", row["model"] or "") if part),
+                     "date": row["entry_date"] or "", "notes": row["notes"] or ""})
+    for item in conn.execute("""SELECT e.*, c.case_number FROM evidence e JOIN cases c ON c.id = e.case_id ORDER BY e.year DESC, e.seq DESC"""):
+        keys = item.keys()
+        found = [(field, label, item[field]) for field, label in ITEM_PASSCODE_FIELDS if field in keys and (item[field] or "").strip()]
+        found += [("drive", "Drive password", d["password"]) for d in conn.execute(
+            "SELECT password FROM drives WHERE evidence_id = ? AND COALESCE(password, '') != ''", (item["id"],))]
+        for field, label, value in found:
+            source = "Brute force / GrayKey" if field == "password" and (item["brute_force"] or "") == "Yes" else "Owner provided"
+            rows.append({"id": f"item-{item['id']}-{field}", "origin": "item", "field": field, "owner": item["owner"] or "",
+                         "passcode": value.strip(), "kind": _guess_kind(value), "source": source, "case_id": item["case_id"],
+                         "case_number": item["case_number"] or "", "evidence_id": item["id"], "evidence_number": item["evidence_number"] or "",
+                         "device": " ".join(part for part in (item["make"] or "", item["model"] or "") if part) or (item["evidence_type"] or ""),
+                         "date": (item["created"] or "")[:10], "notes": label})
+    rows = [row for row in rows if not not_a_passcode(row["passcode"])]  # NEW-113
+    devices = {}
+    for row in rows:
+        devices.setdefault(row["passcode"], set()).add(row["evidence_id"] or f"entry-{row['id']}")
+    for row in rows:
+        row["reused"] = max(0, len(devices.get(row["passcode"], ())) - 1) if row["passcode"] else 0
+    return rows
+
+
+def save_passcode(conn, payload: dict, passcode_id: int | None = None) -> dict:
+    owner = (payload.get("owner") or "").strip()
+    text = str(payload.get("passcode") or "").strip()
+    if not text:
+        raise ValueError("Type the passcode or password.")
+    if not_a_passcode(text):  # NEW-113: 'None' / 'Unknown' would never be listed
+        raise ValueError(f"'{text}' is not a passcode. Only save a passcode or password that was used.")
+    kind = payload.get("kind") or "PIN"
+    source = payload.get("source") or "Owner provided"
+    check_choice("Type", kind, PASSCODE_KINDS)
+    check_choice("Source", source, PASSCODE_SOURCES)
+    evidence_id = int(payload.get("evidence_id") or 0) or None
+    case_id = int(payload.get("case_id") or 0) or None
+    if evidence_id:
+        item = conn.execute("SELECT case_id, owner FROM evidence WHERE id = ?", (evidence_id,)).fetchone()
+        if not item:
+            raise NotFound("That evidence item was not found.")
+        case_id = item["case_id"]
+        owner = owner or (item["owner"] or "")
+    elif case_id and not conn.execute("SELECT 1 FROM cases WHERE id = ?", (case_id,)).fetchone():
+        raise NotFound("That case was not found.")
+    if not owner:
+        raise ValueError("Type the owner's name (the person the passcode belongs to).")
+    values = (owner, text, kind, source, case_id, evidence_id, (payload.get("device") or "").strip(),
+              parse_date(payload.get("date")) or "", (payload.get("notes") or "").strip(), now())
+    if passcode_id:
+        if not conn.execute("SELECT 1 FROM passcodes WHERE id = ?", (passcode_id,)).fetchone():
+            raise NotFound("That passcode entry was not found.")
+        conn.execute("""UPDATE passcodes SET owner=?, passcode=?, kind=?, source=?, case_id=?, evidence_id=?, device=?, entry_date=?, notes=?, updated=?
+                        WHERE id=?""", (*values, passcode_id))
+    else:
+        cur = conn.execute("""INSERT INTO passcodes(owner, passcode, kind, source, case_id, evidence_id, device, entry_date, notes, updated, created)
+                              VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (*values, now()))
+        passcode_id = cur.lastrowid
+    return next(row for row in passcode_rows(conn) if row["origin"] == "entry" and row["id"] == passcode_id)
 
 
 def legal_dict(conn, row) -> dict:
@@ -2871,8 +3451,9 @@ def apply_case_template_defaults(conn, case_row, body: dict, payload: dict) -> N
         payload["checklist_json"] = tmpl["checklist_json"] or "[]"
 
 
-def report_precheck(conn, item: dict, case: dict, kind: str, template: str, no_extraction: bool) -> list:
-    """NEW-89: warnings (not blockers) for the Write report popup. kind is the report flow; template is the file name."""
+def report_precheck(conn, item: dict, case: dict, kind: str, template: str, no_extraction: bool, no_exam: bool = False) -> list:
+    """NEW-89: warnings (not blockers) for the Write report popup. kind is the report flow; template is the file name.
+    NEW-134: with 'No exam conducted' ticked the Forensic exam info warning is left out (the extraction ones stay)."""
     warnings = []
     def add(code, message, jump, field=""):
         warnings.append({"code": code, "message": message, "severity": "warning", "jump": jump, "field": field})
@@ -2908,7 +3489,9 @@ def report_precheck(conn, item: dict, case: dict, kind: str, template: str, no_e
             if missing:
                 add("extraction", "An extraction is missing " + ", ".join(sorted({b for bits in missing for b in bits})) + ".", "extraction", "acqDate")
         exam = item.get("exam") or {}
-        if not exam or not any(
+        if no_exam:
+            pass
+        elif not exam or not any(
             exam.get(key) for key in ("proc_axiom", "proc_examine", "proc_cellebrite", "proc_griffeye", "proc_xways", "other_name", "software")
         ) and not (isinstance(exam, dict) and any(v for k, v in exam.items() if k not in {"media_subtags_saved", "versions"} and v)):
             add("exam", "Forensic exam info has not been filled in.", "exam")
@@ -3043,7 +3626,9 @@ def evidence_dict(conn, row) -> dict:
     data["acquisitions"] = [dict(item) for item in conn.execute(
         "SELECT * FROM acquisitions WHERE evidence_id = ? ORDER BY id", (data["id"],)
     )]
-    data["custody"] = [dict(item) for item in conn.execute(
+    media_view(conn, data, data["acquisitions"])  # NEW-118
+    edited = custody_edit_counts(conn, data["id"])  # NEW-125
+    data["custody"] = [dict(item, edited=edited.get(item["id"], 0)) for item in conn.execute(
         "SELECT * FROM custody WHERE evidence_id = ? ORDER BY COALESCE(at, ''), created, id", (data["id"],)
     )]
     try:
@@ -3056,13 +3641,16 @@ def evidence_dict(conn, row) -> dict:
         data["exam"] = {}
     data["exam_complete"] = bool(data.get("exam_complete"))
     data["no_extraction"] = bool(data.get("no_extraction"))  # NEW-87
+    data["no_exam"] = bool(data.get("no_exam"))  # NEW-134
     data["effective_volume"], data["effective_scale"] = effective_volume(conn, row)
     case = conn.execute("SELECT examiner_role, icac FROM cases WHERE id = ?", (data.get("case_id"),)).fetchone()
     if case:
         data["examiner_role"] = case["examiner_role"] or ""
         data["icac"] = case["icac"] or data.get("icac") or "No"
     data["intake_date"], data["intake_source"] = effective_intake(conn, case, row)  # NEW-45
+    data["intake_from_person"] = first_intake_officer(conn, data["id"])  # NEW-136
     data["photos"] = item_photos(conn, data["id"])  # NEW-46
+    data["custody_description"] = item_text.custody_description(data)  # NEW-117: as on the custody forms
     return data
 
 
@@ -3266,6 +3854,7 @@ def public_settings(conn) -> dict:
         "report_folder": setting(conn, "report_folder", ""),
         "has_logo": logo_mime() is not None,
         "custody_pdf_note": "" if custody_pdf_ready() else REPORTLAB_MISSING,
+        **sync_info(conn),  # NEW-111
         "titles": title_rows(conn),
         "agencies": agency_rows(conn),
         "providers": json_list(conn, "providers", []),
@@ -3440,6 +4029,8 @@ def save_evidence(conn, body: dict, evidence_id: int | None = None) -> dict:
         "working_path": clean_location(body["working_path"]) if "working_path" in body else (current["working_path"] if evidence_id else ""),
         # NEW-87: keep the stored flag when a client (or another form) does not send it
         "no_extraction": (1 if body.get("no_extraction") in (True, 1, "1", "Yes", "yes") else 0) if "no_extraction" in body else (int(current["no_extraction"] or 0) if evidence_id else 0),
+        # NEW-134: No exam conducted, kept the same way
+        "no_exam": (1 if body.get("no_exam") in (True, 1, "1", "Yes", "yes") else 0) if "no_exam" in body else (int(current["no_exam"] or 0) if evidence_id else 0),
         "warrant_served": parse_date(body.get("warrant_served")),
         "data_returned": parse_date(body.get("data_returned")),
         "received_from": body.get("received_from") or "",
@@ -3635,6 +4226,48 @@ def sync_officer_contact(conn, payload: dict, contact_id, action: str):
     return insert_contact(conn, values)
 
 
+def record_case_status(conn, case, op: str, reason: str = "", closed_on: str = "") -> dict:
+    """NEW-144: one close / reopen event (at, op, case, reason, the close date at the event, the examiner, the app version)
+    in case_status_audit and as a JSON line in case-status-audit.log. The caller commits."""
+    line = {"at": now(), "op": op, "case_id": case["id"], "case_number": case["case_number"] or "",
+            "reason": (reason or "").strip()[:1000], "closed_on": closed_on or "",
+            "examiner": setting(conn, "examiner_name", ""), "app_version": APP_VERSION}
+    conn.execute("INSERT INTO case_status_audit(at, op, case_id, case_number, reason, closed_on, examiner, app_version) VALUES(?,?,?,?,?,?,?,?)",
+                 (line["at"], op, line["case_id"], line["case_number"], line["reason"], line["closed_on"], line["examiner"], line["app_version"]))
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        with open(DATA / "case-status-audit.log", "a", encoding="utf-8") as log:
+            log.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return line
+
+
+def case_status_history(conn, case_id: int) -> list[dict]:
+    return [dict(row) for row in conn.execute("SELECT * FROM case_status_audit WHERE case_id = ? ORDER BY id DESC", (case_id,))]
+
+
+def close_case_row(conn, case, reason: str = "") -> None:
+    """NEW-144: the one way a case is closed (Close Case, and the Edit case Status box). Closed already: nothing changes
+    (the close date stays). The close date is today's date; an earlier close stays in the history."""
+    if (case["status"] or "") == "Closed":
+        if not (case["closed_on"] or ""):
+            conn.execute("UPDATE cases SET closed_on = ? WHERE id = ?", (today(), case["id"]))
+        return
+    closed_on = today()
+    conn.execute("UPDATE cases SET status = 'Closed', closed_on = ?, updated = ? WHERE id = ?", (closed_on, now(), case["id"]))
+    record_case_status(conn, case, "close", reason, closed_on)
+
+
+def reopen_case_row(conn, case, reason: str = "") -> None:
+    """NEW-144: the one way a closed case is opened again (Reopen Case, and the Edit case Status box). The close date
+    it had is kept in the history, not on the case."""
+    if (case["status"] or "") != "Closed":
+        raise ValueError("This case is already open.")
+    conn.execute("UPDATE cases SET status = 'Open', closed_on = NULL, updated = ? WHERE id = ?", (now(), case["id"]))
+    record_case_status(conn, case, "reopen", reason, case["closed_on"] or "")
+
+
 def save_case(conn, body: dict, case_id: int | None = None, contacts: bool = True) -> dict:
     number = (body.get("case_number") or "").strip()
     if not number:
@@ -3696,11 +4329,10 @@ def save_case(conn, body: dict, case_id: int | None = None, contacts: bool = Tru
         if payload["folder"] != old_relative:
             root = vault_root(conn)
             move_folder(conn, case_path(conn, before), inside(root, root.joinpath(*payload["folder"].split("/"))))
-        # NEW-36: closing stores the closed date; reopening clears it.
-        if payload["status"] == "Closed":
-            payload["closed_on"] = before["closed_on"] or today()
-        else:
-            payload["closed_on"] = None
+        # NEW-36 / NEW-144: the status goes through close_case_row / reopen_case_row after the save (history); the date is set there.
+        wanted_status = payload["status"]
+        payload["status"] = before["status"] or "Open"
+        payload.pop("closed_on", None)
         if "case_template_id" in body:
             tid = body.get("case_template_id")
             payload["case_template_id"] = int(tid) if tid else None
@@ -3709,6 +4341,12 @@ def save_case(conn, body: dict, case_id: int | None = None, contacts: bool = Tru
         payload["id"] = case_id
         assignments = ", ".join(f"{key} = :{key}" for key in payload if key != "id")
         conn.execute(f"UPDATE cases SET {assignments} WHERE id = :id", payload)
+        changed = conn.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
+        if wanted_status == "Closed":
+            close_case_row(conn, changed, str(body.get("status_reason") or ""))
+        elif (changed["status"] or "") == "Closed":
+            reopen_case_row(conn, changed, str(body.get("status_reason") or ""))
+        payload["status"] = wanted_status
     else:
         # NEW-36: a new case goes into the vault subfolder typed in the form (the last one used is suggested next time).
         parent = clean_subfolder(body.get("subfolder") if "subfolder" in body else setting(conn, "last_case_subfolder", ""))
@@ -3827,7 +4465,7 @@ def browse(kind: str, start: str = "", title: str = "", places: list[str] | None
     BUSY = True
     try:
         hook = os.environ.get("DFR_TEST_PICKER_FILE")
-        if hook and kind == "vault-folder":
+        if hook and kind in ("vault-folder", "case-file"):
             LAST_PICKER = "test"
             return _test_picker(Path(hook), kind, start)
         if kind == "vault-folder" and sys.platform == "win32" and not os.environ.get("DFR_NO_MODERN_PICKER"):
@@ -3870,6 +4508,12 @@ def _browse(kind: str, start: str = "", title: str = "") -> str:
                       f"$d.Description = {_ps_quote(title or 'Choose a folder')}; $d.SelectedPath = {_ps_quote(start)}")
             chosen = "$d.SelectedPath"
             LAST_PICKER = "classic"
+        elif kind == "case-file":
+            # NEW-142 (1.0.32): the Explorer-style Open window, opened in the given folder, one existing file
+            dialog = ("$d = New-Object System.Windows.Forms.OpenFileDialog; $d.CheckFileExists = $true; $d.Multiselect = $false; "
+                      f"$d.Title = {_ps_quote(title or 'Choose the file')}; $d.InitialDirectory = {_ps_quote(start)}")
+            chosen = "$d.FileName"
+            LAST_PICKER = "classic"
         elif kind == "file":
             dialog = "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Choose file'"
             chosen = "$d.FileName"
@@ -3910,7 +4554,9 @@ $owner.Close()
         root.attributes("-topmost", True)
         root.lift()
         root.update()
-        if kind == "file":
+        if kind == "case-file":
+            chosen = filedialog.askopenfilename(parent=root, initialdir=start or None, title=title or None)
+        elif kind == "file":
             chosen = filedialog.askopenfilename()
         else:  # NEW-37: start in the given folder; the Tk folder dialog has its own New folder button on Windows
             chosen = filedialog.askdirectory(parent=root, initialdir=start or None, title=title or None, mustexist=False if kind == "vault-folder" else True)
@@ -4676,6 +5322,105 @@ def export_fpr(conn, evidence_ids: list[int] | None, template_bytes: bytes) -> P
 
 
 def export_dfr(conn, evidence_ids: list[int] | None) -> Path:
+    book = dfr_book(conn, evidence_ids)
+    out = export_path("DFR", ".xlsx")
+    book.save(out)
+    return out
+
+
+def dfr_row_values(conn, row) -> list:
+    """One item's row on a year sheet (the DFR columns since NEW-36)."""
+    volume, scale = effective_volume(conn, row)
+    try:
+        number = float(clean_volume(volume, scale)[0] or "") if volume else None
+    except ValueError:
+        number = None
+    volume = (int(number) if number is not None and number.is_integer() else number) if number is not None else volume
+    try:
+        requested = datetime.strptime((row["request_date"] or "")[:10], "%Y-%m-%d").date()
+    except ValueError:
+        requested = row["request_date"]
+    return [
+        row["evidence_number"], requested, row["case_number"], row["request_city"],
+        row["request_agency"], row["request_officer_name"], row["owner"], row["crime"],
+        row["make"], row["model"], row["evidence_type"], row["legal"],
+        volume, scale, row["icac"], row["password"], row["brute_force"],
+    ]
+
+
+def fill_dfr_summary(conn, summary, rows, per_year: list[tuple[str, int]]):
+    """NEW-111 / NEW-112: the Summary sheet: last and next DFR numbers (whole desk), counts of the listed items and the
+    number of items on each year sheet (Arial)."""
+    from openpyxl.styles import Font
+    numbers = dfr_numbers(conn)
+    lines = [
+        ("DFR Manager evidence list", ""),
+        ("", ""),
+        ("Last DFR number", numbers["last"] or "None yet"),
+        ("Next DFR number", numbers["next"]),
+        ("Most recently added", numbers["latest"] or "None yet"),
+        ("Evidence items", len(rows)),
+        ("Cases", len({row["case_id"] for row in rows})),
+        ("Updated", datetime.now().strftime("%m/%d/%Y %H:%M").lstrip("0").replace("/0", "/")),
+        ("Examiner", setting(conn, "examiner_name", "")),
+        ("Agency", setting(conn, "agency", "")),
+        ("", ""),
+        ("Items per year", "Items"),
+    ] + [(year, count) for year, count in per_year]
+    for line in lines:
+        summary.append(list(line))
+    for cells in summary.iter_rows():
+        for cell in cells:
+            cell.font = Font(name="Arial", size=11, bold=cell.column == 1)
+    summary["A1"].font = Font(name="Arial", size=14, bold=True)
+    for ref in ("B3", "B4"):
+        summary[ref].font = Font(name="Arial", size=16, bold=True)
+    summary["B12"].font = Font(name="Arial", size=11, bold=True)
+    summary.column_dimensions["A"].width = 24
+    summary.column_dimensions["B"].width = 34
+
+
+DFR_HEADERS = [
+    "DFR", "Request Date", "Case #", "Offense City", "Agency", "Agent", "Owner", "Crime",
+    "Make", "Model", "Type", "Legal", "Volume", "Scale", "ICAC",
+    "Password", "Brute",
+]  # NEW-36: Color, Carrier, OS, Serial and Notes removed
+OTHER_YEAR_SHEET = "Other"
+_YEAR_RE = r"((?:19|20)\d{2})"
+
+
+def dfr_year_of(conn, row, fmt: dict | None = None, intake: str = "") -> str:
+    """NEW-112 (1.0.26): the year sheet an item goes on. First the year in its DFR number read with the DFR number
+    format in Settings (any prefix, with or without the hyphen); then a year in a number made under an earlier format
+    (another prefix); a number without a year uses the item's intake date, then the date it was added. 'Other' when
+    none gives a year."""
+    fmt = fmt or dfr_format(conn)
+    number = str(row["evidence_number"] or "").strip()
+    with_year = (fmt.get("year") or "Yes") == "Yes"
+    if with_year:
+        prefix = re.escape((fmt.get("prefix") or "").strip())
+        match = re.match(rf"^{prefix}{_YEAR_RE}-?\d{{2,5}}(?!\d)", number, re.I)
+        if match:
+            return match.group(1)
+    match = re.match(rf"^[^\d]*{_YEAR_RE}-?\d{{2,5}}(?!\d)", number)
+    if match and (with_year or str(row["year"] or "") == match.group(1)):
+        return match.group(1)
+    for value in (intake, row["created"]):
+        match = re.match(rf"^{_YEAR_RE}-\d{{2}}-\d{{2}}", str(value or "").strip())
+        if match:
+            return match.group(1)
+    return OTHER_YEAR_SHEET
+
+
+def _dfr_sort_key(number) -> list:
+    """Natural order of DFR numbers (DFR2026-009 before DFR2026-010, any prefix)."""
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part.lower()) for part in re.split(r"(\d+)", str(number or "")) if part]
+
+
+def dfr_book(conn, evidence_ids: list[int] | None):
+    """Export DFR's workbook. NEW-112 (1.0.26): a Summary sheet first (last / next DFR number, items per year), then one
+    sheet per year of the DFR numbers, newest year first, each with the same columns and sorted by DFR number, then
+    'Other' (no year found). NEW-115 (1.0.27): no Extractions sheet. NEW-111's synced evidence list is this same workbook."""
     query = """
       SELECT e.*, c.case_number, c.request_city, c.request_agency, c.request_officer_name,
              c.request_date, c.crime
@@ -4685,56 +5430,26 @@ def export_dfr(conn, evidence_ids: list[int] | None) -> Path:
     rows = [row for row in conn.execute(query) if not evidence_ids or row["id"] in evidence_ids]
     if evidence_ids and not rows:
         raise ValueError("No DFR records matched that selection.")
+    fmt = dfr_format(conn)
+    by_year: dict[str, list] = {}
+    for row in rows:
+        by_year.setdefault(dfr_year_of(conn, row, fmt, first_intake(conn, row["id"])), []).append(row)
+    years = sorted((year for year in by_year if year != OTHER_YEAR_SHEET), key=int, reverse=True)
+    if OTHER_YEAR_SHEET in by_year:
+        years.append(OTHER_YEAR_SHEET)
     book = openpyxl.Workbook()
-    sheet = book.active
-    sheet.title = "DFR"
-    headers = [
-        "DFR", "Request Date", "Case #", "Offense City", "Agency", "Agent", "Owner", "Crime",
-        "Make", "Model", "Type", "Legal", "Volume", "Scale", "ICAC",
-        "Password", "Brute",
-    ]  # NEW-36: Color, Carrier, OS, Serial and Notes removed
-    sheet.append(headers)
-    for row in rows:
-        volume, scale = effective_volume(conn, row)
-        try:
-            number = float(clean_volume(volume, scale)[0] or "") if volume else None
-        except ValueError:
-            number = None
-        volume = (int(number) if number is not None and number.is_integer() else number) if number is not None else volume
-        try:
-            requested = datetime.strptime((row["request_date"] or "")[:10], "%Y-%m-%d").date()
-        except ValueError:
-            requested = row["request_date"]
-        sheet.append([
-            row["evidence_number"], requested, row["case_number"], row["request_city"],
-            row["request_agency"], row["request_officer_name"], row["owner"], row["crime"],
-            row["make"], row["model"], row["evidence_type"], row["legal"],
-            volume, scale, row["icac"], row["password"], row["brute_force"],
-        ])
-    for cell in sheet["B"][1:]:
-        cell.number_format = "m/d/yyyy"
-    # NEW-68: every extraction of the exported items (an item can have several, e.g. GrayKey and Cellebrite), one row
-    # each, in date order. The original / working copy paths stay on the desk (as on the DFR sheet, NEW-61).
-    extractions = book.create_sheet("Extractions")
-    extractions.append(["DFR", "Case #", "Extraction Date", "Software", "Version", "Extraction Type", "Volume", "Scale"])
-    for row in rows:
-        for acq in extraction_list(conn, row["id"]):
-            try:
-                amount = float(clean_volume(acq["volume"], acq["scale"])[0] or "") if acq["volume"] else None
-            except ValueError:
-                amount = None
-            amount = (int(amount) if amount is not None and amount.is_integer() else amount) if amount is not None else (acq["volume"] or None)
-            try:
-                when = datetime.strptime((acq["acquire_date"] or "")[:10], "%Y-%m-%d").date()
-            except ValueError:
-                when = acq["acquire_date"] or None
-            extractions.append([row["evidence_number"], row["case_number"], when, acq["software"] or "", acq["software_version"] or "",
-                                acq["extraction_type"] or "", amount, (acq["scale"] or "GB") if acq["volume"] else ""])
-    for cell in extractions["C"][1:]:
-        cell.number_format = "m/d/yyyy"
-    out = export_path("DFR", ".xlsx")
-    book.save(out)
-    return out
+    summary = book.active
+    summary.title = "Summary"
+    fill_dfr_summary(conn, summary, rows, [(year, len(by_year[year])) for year in years])
+    for year in years or [str(date.today().year)]:  # an empty desk still gets this year's sheet with the column titles
+        sheet = book.create_sheet(year)
+        sheet.append(DFR_HEADERS)
+        for row in sorted(by_year.get(year, []), key=lambda item: (_dfr_sort_key(item["evidence_number"]), item["id"])):
+            sheet.append(dfr_row_values(conn, row))
+        for cell in sheet["B"][1:]:
+            cell.number_format = "m/d/yyyy"
+    # NEW-115 (1.0.27): no Extractions sheet (the extractions stay on the desk)
+    return book
 
 
 ANDROID_TAGS = [
@@ -4752,25 +5467,27 @@ PROCESSING_TOOLS = ("axiom", "examine", "cellebrite", "griffeye", "xways")
 REPORT_PROCESSING_NOTE = {"last": ""}
 
 
-def missing_processing(kind: str, exam: dict, no_extraction: bool) -> bool:
+def missing_processing(kind: str, exam: dict, no_extraction: bool, no_exam: bool = False) -> bool:
     """NEW-43: an extracted item (not 'No extraction was possible') has no processing software ticked. The Warrant flow is
-    not checked: an SW return without processing has its own paragraph."""
-    if no_extraction or kind == "warrant":
+    not checked: an SW return without processing has its own paragraph. NEW-134: nor an item with 'No exam conducted'."""
+    if no_extraction or no_exam or kind == "warrant":
         return False
     return not any((exam or {}).get(f"proc_{name}") for name in PROCESSING_TOOLS)
 
 
-def processing_problem(kind: str, exam: dict, no_extraction: bool) -> str:
+def processing_problem(kind: str, exam: dict, no_extraction: bool, no_exam: bool = False) -> str:
     """NEW-55 (1.0.9): Write report needs processing software for every extracted Mobile, Computer and Storage item
     (Mobile Full / Portable, PC Full / Portable) unless 'No extraction was possible' is ticked, so no report is written
     without its processing paragraphs. The Warrant (SW Data) flow is not checked: without processing it writes its
-    manual-review paragraph (three_b). Returns the message, or '' when the report can be written."""
-    if no_extraction or kind == "warrant":
+    manual-review paragraph (three_b). Returns the message, or '' when the report can be written.
+    NEW-134 (1.0.31): 'No exam conducted' (extracted, then passed to another examiner for processing) needs no
+    processing software either; the report is written without processing paragraphs."""
+    if no_extraction or no_exam or kind == "warrant":
         return ""
     ticked = [name for name in PROCESSING_TOOLS if (exam or {}).get(f"proc_{name}")]
     if not ticked:
         return ("No processing software is selected in Forensic exam info. Tick the software used (Axiom / Examine, "
-                "Cellebrite, Griffeye or X-Ways), or tick 'No extraction was possible', then write the report.")
+                "Cellebrite, Griffeye or X-Ways), or tick 'No extraction was possible' or 'No Exam Conducted', then write the report.")
     # NEW-56 (1.0.10): Mobile Full with only X-Ways is no longer refused; it writes the eight_xways paragraph.
     return ""
 
@@ -4835,13 +5552,15 @@ def report_file(conn, case, evidence, kind: str, template_name: str, options: di
         "iccid": evidence["iccid"],
         "password": evidence["password"],
         "hd_make": drive.get("make") or "",
-        "hd_model": drive.get("model") or "",
-        "hd_serial": drive.get("serial") or "",
+        # NEW-109 (1.0.24): with no drive row, the imaged media is the extraction's source media (from the imaging log)
+        "hd_model": drive.get("model") or (dict(acquisition).get("media_model") if acquisition else "") or "",
+        "hd_serial": drive.get("serial") or (dict(acquisition).get("media_serial") if acquisition else "") or "",
         "warrant_served": evidence["warrant_served"] if "warrant_served" in evidence.keys() else "",
         "data_returned": evidence["data_returned"] if "data_returned" in evidence.keys() else "",
         # NEW-36 report fields
         "agency_number": evidence["agency_number"] or "",
         "intake_date": effective_intake(conn, case, evidence)[0],  # NEW-45: Case Agent SW Data -> Data returned date
+        "intake_from_person": first_intake_officer(conn, evidence["id"]),  # NEW-136: From side of this item's Intake record
         "memory_card": evidence["memory_card"] or "",
         "sim_card": evidence["sim_card"] or "",
         "condition": evidence["device_condition"] or "",
@@ -4881,17 +5600,17 @@ def report_file(conn, case, evidence, kind: str, template_name: str, options: di
     every = [dict(row) for row in extraction_list(conn, evidence["id"])]
     report_options["extractions"] = [{key: row.get(key) or "" for key in ("acquire_date", "software", "software_version", "extraction_type", "volume", "scale")}
                                      for row in every]
-    report_options["acquire_note"] = ("\n\n".join(text for text in map(acquisition_summary, every) if text)
-                                      if len(every) > 1 else acquisition_summary(shaped_acq))
+    acquire_rows = every if len(every) > 1 else ([shaped_acq] if shaped_acq else [])  # NEW-139: filled once the template is known
     report_options["no_extraction"] = bool(options.get("no_extraction"))
     report_options["no_evidence"] = bool(options.get("no_evidence"))
+    report_options["no_exam"] = bool(options.get("no_exam")) if "no_exam" in options else bool(evidence["no_exam"])  # NEW-134
     # NEW-51: the old program asked "Were additional extractions performed?" (five / six_cellebrite_multiple).
     report_options["multiple_extractions"] = bool(options.get("multiple_extractions"))
     for name in ("axiom", "cellebrite", "griffeye", "examine", "xways"):
         if exam.get(f"proc_{name}"):
             report_options[f"proc_{name}"] = True
     # NEW-55 (1.0.9): required, not only a warning (NEW-43 let the report be written anyway).
-    problem = processing_problem(kind, exam, report_options["no_extraction"])
+    problem = processing_problem(kind, exam, report_options["no_extraction"], report_options["no_exam"])
     if problem:
         raise ValueError(problem)
     REPORT_PROCESSING_NOTE["last"] = ""
@@ -4908,6 +5627,12 @@ def report_file(conn, case, evidence, kind: str, template_name: str, options: di
     # NEW-58: the Device photos chosen in Write report (PY_PHOTO1..4); boxes without a photo print blank.
     photo_paths, photo_ids = report_photo_choice(conn, evidence, options.get("photos"), template if template.is_file() else Path())
     report_options["photo_paths"] = photo_paths
+    # NEW-139 (1.0.32): IMAGE ACQUISITION LOG: each extraction's linked imaging log, read now from its Original /
+    # Working copy folder (never stored); a broken link stops the write (LogLinkBroken: the page offers to reconnect it,
+    # use the summary for it, or cancel). A template without the field never reads a log.
+    wants_log = "PY_ACQUIRE" in template_tags(template) if template.is_file() else kind.startswith("pc")
+    logs = linked_logs(acquire_rows, options.get("log_summary_ids")) if wants_log else {}
+    report_options["acquire_note"] = "\n\n".join(text for text in (acquisition_log(row, logs) for row in acquire_rows) if text)
     payload, filename = write_report(template, kind, shaped_case, shaped_evidence, shaped_acq, report_options, {
         "examiner_title": settings["examiner_title"],
         "examiner": settings["examiner_name"],
@@ -4947,12 +5672,14 @@ def report_file(conn, case, evidence, kind: str, template_name: str, options: di
     return target
 
 
-def custody_report(conn, case, ids: list[int], save_copy: bool, copy_from: str = ""):
+def custody_report(conn, case, ids: list[int], save_copy: bool, copy_from: str = "", filename: str = "", overwrite: bool = False):
     """Chain of custody PDF for the chosen items of a case (all items when none are chosen).
 
     Returns the download copy in data/ and, when asked, the copy saved to the case's Reports folder.
     NEW-85: copy_from reuses an already-generated export (the print preview) so Print/Save writes
     the exact PDF that was shown, without building a second one.
+    NEW-133 (1.0.31): filename is the name the examiner typed for the saved copy (made safe for Windows, .pdf added);
+    an existing file is never replaced silently: FileExistsError (409) unless overwrite was confirmed.
     """
     build_custody_pdf = custody_pdf_builder()
     rows = conn.execute("SELECT * FROM evidence WHERE case_id = ? ORDER BY year, seq", (case["id"],)).fetchall()
@@ -4965,6 +5692,8 @@ def custody_report(conn, case, ids: list[int], save_copy: bool, copy_from: str =
             raise NotFound(f"Evidence item {', '.join(missing)} is not on this case.")
         rows = [row for row in rows if row["id"] in set(ids)]
     items = [evidence_dict(conn, row) for row in rows]
+    for item in items:  # NEW-125: edited / removed custody records print with their original values and the reason
+        item["custody_corrections"] = custody_audit_rows(conn, evidence_id=item["id"])
     total = conn.execute("SELECT COUNT(*) FROM evidence WHERE case_id = ?", (case["id"],)).fetchone()[0]
     if copy_from:
         source = download_target(copy_from)
@@ -4982,13 +5711,1101 @@ def custody_report(conn, case, ids: list[int], save_copy: bool, copy_from: str =
         target.write_bytes(payload)
     saved = None
     if save_copy:
-        reports = case_folder(conn, case) / "Reports"
-        reports.mkdir(parents=True, exist_ok=True)
-        scope = "All items" if len(items) == total else f"{len(items)} items"
-        saved = unique_target(reports, safe_name(f"Chain of Custody - {case['case_number']} - {scope} - {datetime.now():%Y-%m-%d}.pdf", 150))
+        reports = custody_forms_folder(conn, case)  # NEW-123: Documents/Custody Forms (listed on the Files tab)
+        typed = custody_copy_name(filename)
+        if typed:
+            saved = inside(reports, reports / typed)
+            if saved.exists() and not overwrite:
+                raise FileExistsError(f"{typed} already exists in the case's Custody Forms folder. Replace it?")
+        else:
+            saved = unique_target(reports, custody_default_name(case, len(items), total))
         saved.write_bytes(payload)
         record_file(conn, case["id"], None, saved, "custody")
     return target, saved
+
+
+def custody_default_name(case, count: int, total: int) -> str:
+    """The suggested name of a saved chain of custody report (NEW-123; NEW-133 shows it in the editable box)."""
+    scope = "All items" if count == total else f"{count} items"
+    return safe_name(f"Chain of Custody - {case['case_number']} - {scope} - {datetime.now():%Y-%m-%d}.pdf", 150)
+
+
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10)), *(f"LPT{n}" for n in range(1, 10))}
+
+
+def custody_copy_name(filename: str) -> str:
+    """NEW-133: a typed file name made safe for Windows: no folder parts, no characters Windows refuses, no trailing dots
+    or spaces, not a reserved device name, at most 150 characters, ending in .pdf. '' when nothing usable was typed."""
+    text = str(filename or "").replace("\\", "/").split("/")[-1].strip()
+    if text.lower().endswith(".pdf"):
+        text = text[:-4]
+    text = re.sub(r'[<>:"|?*\x00-\x1f]', "", text)
+    text = " ".join(text.split()).strip(" .")
+    if not text:
+        return ""
+    if text.split(".")[0].upper() in WINDOWS_RESERVED:
+        text = "_" + text
+    return text[:146].rstrip(" .") + ".pdf"
+
+
+def custody_transaction(conn, payload: dict):
+    """NEW-110: (case, transaction, items) for a saved transaction (custody_id or txn_id: every entry logged with it)
+    or for the unsaved entry in the custody dialog (draft: evidence_ids, action, at, from / to name and agency)."""
+    draft = payload.get("draft")
+    if isinstance(draft, dict):
+        ids = id_list(draft.get("evidence_ids") or [])
+        if not ids:
+            raise ValueError("Select at least one evidence item.")
+        transaction = {key: str(draft.get(key) or "").strip() for key in ("action", "from_person", "from_agency", "to_person", "to_agency")}
+        transaction["action"] = transaction["action"] or "Transfer"
+        raw_date = str(draft.get("at") or "").strip()
+        transaction["at"] = parse_date(raw_date) if raw_date else today()
+        if raw_date and not transaction["at"]:
+            raise ValueError("Enter the date as M/D/YYYY.")
+        notes = {evidence_id: str(draft.get("notes") or "").strip() for evidence_id in ids}  # NEW-122
+    else:
+        txn_id = str(payload.get("txn_id") or "").strip()
+        if not txn_id:
+            row = conn.execute("SELECT * FROM custody WHERE id = ?", (int(payload.get("custody_id") or 0),)).fetchone()
+            if not row:
+                raise NotFound("That custody record was not found.")
+            txn_id = row["txn_id"] or ""
+            entries = [row] if not txn_id else conn.execute("SELECT * FROM custody WHERE txn_id = ? ORDER BY id", (txn_id,)).fetchall()
+        else:
+            entries = conn.execute("SELECT * FROM custody WHERE txn_id = ? ORDER BY id", (txn_id,)).fetchall()
+        if not entries:
+            raise NotFound("That custody transaction was not found.")
+        first = entries[0]
+        transaction = {key: first[key] or "" for key in ("action", "at", "from_person", "from_agency", "to_person", "to_agency")}
+        transaction["txn_id"] = txn_id
+        ids = [entry["evidence_id"] for entry in entries]
+        notes = {entry["evidence_id"]: str(entry["notes"] or "").strip() for entry in entries}  # NEW-122: each entry's note
+    rows = [conn.execute("SELECT * FROM evidence WHERE id = ?", (evidence_id,)).fetchone() for evidence_id in ids]
+    if any(row is None for row in rows):
+        raise NotFound("An evidence item of this transaction was not found.")
+    if len({row["case_id"] for row in rows}) != 1:
+        raise ValueError("A custody transaction's items must all be on one case.")
+    case = conn.execute("SELECT * FROM cases WHERE id = ?", (rows[0]["case_id"],)).fetchone()
+    rows.sort(key=lambda row: (row["year"] or 0, row["seq"] or 0, row["id"]))
+    return case, transaction, [dict(dict(row), custody_note=notes.get(row["id"], "")) for row in rows]
+
+
+def custody_transaction_report(conn, payload: dict):
+    """NEW-110: the approved single-transaction form as a PDF (download copy in data/); save_copy also puts it in the
+    case's Reports folder. copy_from reuses the previewed PDF, as the cumulative report does (NEW-85)."""
+    build = transaction_pdf_builder()
+    case, transaction, items = custody_transaction(conn, payload)
+    copy_from = str(payload.get("copy_from") or "")
+    if copy_from:
+        target = download_target(copy_from)
+        if not target.is_file():
+            raise NotFound("The previewed custody form is no longer available. Close the preview and try again.")
+        data = target.read_bytes()
+    else:
+        data = build(setting(conn, "agency", ""), dict(case), transaction, items, font_dir=FONTS)
+        tag = re.sub(r"[^A-Za-z0-9\-]+", "-", case["case_number"]).strip("-") or "case"
+        target = export_path(f"Custody-Transaction-{tag}", ".pdf")
+        target.write_bytes(data)
+    saved = None
+    if payload.get("save_copy"):
+        if isinstance(payload.get("draft"), dict):  # NEW-124: only a recorded transaction's form is kept as a file
+            raise ValueError("Save the custody entry first; then its form can be saved as a PDF.")
+        reports = custody_forms_folder(conn, case)  # NEW-123 / NEW-124: Documents/Custody Forms
+        when = str(transaction.get("at") or "")[:10] or f"{datetime.now():%Y-%m-%d}"
+        saved = unique_target(reports, safe_name(f"Custody Transaction - {case['case_number']} - {transaction.get('action') or 'Transfer'} - {when}.pdf", 150))
+        saved.write_bytes(data)
+        record_file(conn, case["id"], None, saved, "custody")
+    return target, saved
+
+
+# ---------------- NEW-123..128 (1.0.29) ----------------
+CUSTODY_FORMS = "Custody Forms"  # NEW-123 / NEW-124: case folder / Documents / Custody Forms
+
+
+def custody_forms_folder(conn, case) -> Path:
+    base = case_folder(conn, case)
+    folder = inside(base, base / DOCS / CUSTODY_FORMS)
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+CUSTODY_PICTURES = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".gif", ".bmp", ".webp", ".heic")
+CUSTODY_UPLOAD_TYPES = (".pdf",) + CUSTODY_PICTURES  # NEW-128: scanned / photographed signed forms
+CUSTODY_UPLOAD_REFUSED = "Only PDF files and pictures (JPG, PNG, TIFF, GIF, BMP, WEBP, HEIC) can be added to Custody Forms."
+
+
+def is_custody_forms_folder(conn, case, folder: Path) -> bool:
+    """NEW-128: True when folder is this case's Documents/Custody Forms folder (Windows compares names without case)."""
+    wanted = case_path(conn, case) / DOCS / CUSTODY_FORMS
+    try:
+        return str(Path(folder).resolve()).casefold() == str(wanted.resolve()).casefold()
+    except OSError:
+        return False
+
+
+def picture_pdf(path: Path) -> bytes:
+    """NEW-128: a one-page PDF of a scanned / photographed custody form, so it can go into the Print bundle."""
+    from PIL import Image, ImageOps
+    with Image.open(path) as img:
+        img = ImageOps.exif_transpose(img)
+        dpi = img.info.get("dpi") or (200, 200)
+        resolution = float(dpi[0] or 200) if isinstance(dpi, (tuple, list)) else float(dpi or 200)
+        if img.width / max(resolution, 1) > 17 or img.height / max(resolution, 1) > 22:  # no 40-inch pages
+            resolution = max(img.width / 8.5, img.height / 11.0)
+        out = BytesIO()
+        img.convert("RGB").save(out, "PDF", resolution=max(resolution, 72.0))
+        return out.getvalue()
+
+
+def sync_custody_forms(conn, case) -> int:
+    """NEW-123: PDFs in the case's Documents/Custody Forms folder (saved there by DFR Manager, or put there by hand) are
+    listed on the Files tab: any not in the files table yet are recorded as custody forms. Nothing is moved or removed."""
+    folder = case_path(conn, case) / DOCS / CUSTODY_FORMS
+    if not folder.is_dir():
+        return 0
+    known = {os.path.normcase(str(row["path"] or "")) for row in conn.execute("SELECT path FROM files")}
+    added = 0
+    for entry in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_file() and entry.suffix.lower() in CUSTODY_UPLOAD_TYPES and os.path.normcase(str(entry)) not in known:
+            record_file(conn, case["id"], None, entry, "custody")
+            added += 1
+    return added
+
+
+# ---- NEW-125: custody records added by mistake can be corrected or removed; the original is always kept ----
+CUSTODY_EDIT_FIELDS = ("action", "at", "from_person", "from_agency", "to_person", "to_agency", "notes")
+CUSTODY_LABELS = {"action": "Action", "at": "Date", "from_person": "From name", "from_agency": "From agency", "to_person": "To name",
+                  "to_agency": "To agency", "notes": "Notes"}
+CUSTODY_ACTIONS = ("Intake", "Transfer", "Release", "Return")
+
+
+def custody_snapshot(row) -> dict:
+    keys = row.keys()
+    return {key: (row[key] if key in keys else "") or "" for key in ("id", "evidence_id", "txn_id", *CUSTODY_EDIT_FIELDS, "created")}
+
+
+def custody_edit_counts(conn, evidence_id: int) -> dict:
+    try:
+        return {row[0]: row[1] for row in conn.execute(
+            "SELECT custody_id, COUNT(*) FROM custody_audit WHERE evidence_id = ? AND op = 'edit' GROUP BY custody_id", (evidence_id,))}
+    except sqlite3.OperationalError:  # a database not migrated yet
+        return {}
+
+
+def custody_audit_rows(conn, case_id: int | None = None, evidence_id: int | None = None) -> list[dict]:
+    where, args = ("evidence_id = ?", (evidence_id,)) if evidence_id is not None else ("case_id = ?", (case_id,))
+    try:
+        rows = conn.execute(f"SELECT * FROM custody_audit WHERE {where} AND op IN ('edit', 'remove') ORDER BY id", args).fetchall()  # NEW-129: form-file deletions are listed apart
+    except sqlite3.OperationalError:
+        return []
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["before"] = json.loads(row["before_json"] or "{}")
+        item["after"] = json.loads(row["after_json"]) if row["after_json"] else None
+        item["changes"] = [{"field": key, "label": CUSTODY_LABELS[key], "from": item["before"].get(key, ""), "to": item["after"].get(key, "")}
+                           for key in CUSTODY_EDIT_FIELDS if item["after"] is not None and item["before"].get(key, "") != item["after"].get(key, "")]
+        out.append(item)
+    return out
+
+
+def write_custody_log(lines: list[dict]) -> None:
+    """NEW-125: custody-audit.log beside the other logs (one JSON line per corrected or removed record)."""
+    if not lines:
+        return
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        with open(DATA / "custody-audit.log", "a", encoding="utf-8") as log:
+            for line in lines:
+                log.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _custody_audit(conn, op: str, row, reason: str, after: dict | None, stamp: str) -> dict:
+    evidence = conn.execute("SELECT e.evidence_number, e.case_id, c.case_number FROM evidence e JOIN cases c ON c.id = e.case_id WHERE e.id = ?",
+                            (row["evidence_id"],)).fetchone()
+    before = custody_snapshot(row)
+    conn.execute(
+        "INSERT INTO custody_audit(at, op, custody_id, txn_id, evidence_id, case_id, evidence_number, reason, before_json, after_json, app_version) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (stamp, op, row["id"], row["txn_id"] or "", row["evidence_id"], evidence["case_id"] if evidence else None,
+         evidence["evidence_number"] if evidence else "", reason, json.dumps(before, ensure_ascii=False),
+         json.dumps(after, ensure_ascii=False) if after is not None else "", APP_VERSION))
+    return {"at": stamp, "op": op, "case": evidence["case_number"] if evidence else "", "item": evidence["evidence_number"] if evidence else "",
+            "custody_id": row["id"], "txn_id": row["txn_id"] or "", "reason": reason, "before": before, "after": after}
+
+
+def _custody_reason(payload: dict) -> str:
+    reason = " ".join(str(payload.get("reason") or "").split())
+    if len(reason) < 3:
+        raise ValueError("Enter the reason for the correction (it is kept with the original record).")
+    return reason[:500]
+
+
+def custody_scope(conn, custody_id: int, scope: str) -> list:
+    row = conn.execute("SELECT * FROM custody WHERE id = ?", (custody_id,)).fetchone()
+    if not row:
+        raise NotFound("That custody record was not found.")
+    if scope == "transaction" and row["txn_id"]:
+        return conn.execute("SELECT * FROM custody WHERE txn_id = ? ORDER BY id", (row["txn_id"],)).fetchall()
+    return [row]
+
+
+def edit_custody(conn, custody_id: int, payload: dict) -> list[dict]:
+    """NEW-125: correct a custody record (scope 'transaction': every item logged with it, the default; 'entry': this
+    item's record only). The reason is required; the original values are kept in custody_audit and custody-audit.log."""
+    reason = _custody_reason(payload)
+    rows = custody_scope(conn, custody_id, str(payload.get("scope") or "transaction"))
+    wanted = {}
+    for key in CUSTODY_EDIT_FIELDS:
+        if key in payload:
+            value = str(payload.get(key) or "").strip()
+            if key == "at":
+                value = parse_date(value) if value else ""
+                if not value:
+                    raise ValueError("Enter the date as M/D/YYYY.")
+            if key == "action":
+                if value not in CUSTODY_ACTIONS:
+                    raise ValueError("Choose the action (Intake, Transfer, Release or Return).")
+            wanted[key] = value
+    stamp = now()
+    lines = []
+    for row in rows:
+        before = custody_snapshot(row)
+        after = dict(before, **wanted)
+        if all(str(before[key]) == str(after[key]) for key in CUSTODY_EDIT_FIELDS):
+            continue
+        conn.execute(f"UPDATE custody SET {', '.join(f'{key} = ?' for key in CUSTODY_EDIT_FIELDS)} WHERE id = ?",
+                     (*[after[key] for key in CUSTODY_EDIT_FIELDS], row["id"]))
+        lines.append(_custody_audit(conn, "edit", row, reason, {key: after[key] for key in ("id", "evidence_id", "txn_id", *CUSTODY_EDIT_FIELDS, "created")}, stamp))
+    if not lines:
+        raise ValueError("Nothing was changed.")
+    return lines
+
+
+def remove_custody(conn, payload: dict) -> list[dict]:
+    """NEW-125: remove custody records added by mistake. Needs confirm=true and a reason; every removed record is kept
+    in custody_audit (all its values) and custody-audit.log, and is listed under the item's custody corrections."""
+    if payload.get("confirm") is not True:
+        raise ValueError("Confirm the removal: tick that these custody records were added by mistake.")
+    reason = _custody_reason(payload)
+    ids = id_list(payload.get("custody_ids") or [])
+    if not ids:
+        raise ValueError("Select at least one custody record to remove.")
+    rows = []
+    for custody_id in ids:
+        row = conn.execute("SELECT * FROM custody WHERE id = ?", (custody_id,)).fetchone()
+        if not row:
+            raise NotFound(f"Custody record {custody_id} was not found. Nothing was removed.")
+        rows.append(row)
+    cases = {conn.execute("SELECT case_id FROM evidence WHERE id = ?", (row["evidence_id"],)).fetchone()[0] for row in rows}
+    if len(cases) != 1:
+        raise ValueError("Custody records of one case can be removed together.")
+    stamp = now()
+    lines = [_custody_audit(conn, "remove", row, reason, None, stamp) for row in rows]
+    conn.executemany("DELETE FROM custody WHERE id = ?", [(row["id"],) for row in rows])
+    return lines
+
+
+# ---- NEW-126: the Files tab opens a file in the default program (only files inside the case folder) ----
+def delete_custody_form(conn, row) -> dict:
+    """NEW-129: delete one custody form FILE listed on the Files tab (a generated chain of custody report, a saved
+    transaction form, an uploaded scan, an older copy in Reports). Only that file, only inside the case folder (the
+    stored path is resolved first, so '..' or an outside path is refused). The custody records are not touched (NEW-125
+    corrects those). Each deletion is kept: path, size, SHA-256, time and app version in custody_audit (op
+    'form-delete') and as a JSON line in custody-audit.log."""
+    case = conn.execute("SELECT * FROM cases WHERE id = ?", (row["case_id"],)).fetchone()
+    if not case:
+        raise NotFound("That file is not on a case.")
+    target = stored_path(conn, row["path"] or "")
+    try:
+        real, base = target.resolve(), case_path(conn, case).resolve()
+        within = bool(str(row["path"] or "").strip()) and real.is_relative_to(base) and real != base
+    except (OSError, ValueError):
+        within = False
+    if not within:
+        raise OutsideCase(f"{row['filename']} is not inside this case's folder, so DFR Manager does not delete it.")
+    size = sha = None
+    if real.is_file():
+        size, sha = real.stat().st_size, file_sha256(real)
+        thumbs.forget(real, thumb_dir())
+        real.unlink()
+    stamp = now()
+    before = {"file_id": row["id"], "filename": row["filename"], "path": str(real), "size": size, "sha256": sha or "",
+              "kind": row["kind"], "listed_since": row["uploaded"], "already_missing": size is None}
+    conn.execute(
+        "INSERT INTO custody_audit(at, op, custody_id, txn_id, evidence_id, case_id, evidence_number, reason, before_json, after_json, app_version) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (stamp, "form-delete", None, "", None, case["id"], "", "Custody form file deleted on the Files tab", json.dumps(before, ensure_ascii=False), "", APP_VERSION))
+    conn.execute("DELETE FROM files WHERE id = ?", (row["id"],))
+    line = {"at": stamp, "op": "form-delete", "case": case["case_number"], **before, "app_version": APP_VERSION}
+    write_custody_log([line])
+    return line
+
+
+# ---- NEW-142 (1.0.32): a Files tab entry whose file is gone from the disk (renamed / moved in Explorer) ----
+def _file_record(conn, table: str, record_id: int):
+    name = "files" if table == "files" else "legal_docs"
+    row = conn.execute(f"SELECT * FROM {name} WHERE id = ?", (record_id,)).fetchone()
+    if not row:
+        raise NotFound("That file was not found.")
+    case = conn.execute("SELECT * FROM cases WHERE id = ?", (row["case_id"],)).fetchone()
+    if not case:
+        raise OutsideCase("That file is not on a case.")
+    return name, row, case
+
+
+def relocate_start(conn, table: str, record_id: int) -> Path:
+    """The Relocate picker opens in the case folder of the listed file."""
+    _name, _row, case = _file_record(conn, table, record_id)
+    folder = case_path(conn, case)
+    return folder if folder.is_dir() else vault_root(conn)
+
+
+def _audit_file_link(conn, case, op: str, reason: str, before: dict, after: dict | None) -> dict:
+    stamp = now()
+    conn.execute(
+        "INSERT INTO custody_audit(at, op, custody_id, txn_id, evidence_id, case_id, evidence_number, reason, before_json, after_json, app_version) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (stamp, op, None, "", None, case["id"], "", reason, json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False) if after is not None else "", APP_VERSION))
+    line = {"at": stamp, "op": op, "case": case["case_number"], **before, **({"new_path": after["path"], "new_filename": after["filename"]} if after else {}), "app_version": APP_VERSION}
+    write_custody_log([line])
+    return line
+
+
+def relink_case_file(conn, table: str, record_id: int, action: str, payload: dict) -> dict:
+    """NEW-142: a file listed on the Files tab that is no longer on the disk.
+    relocate: the examiner picks the file now (it must be inside this case's folder); the record's stored path, file name
+      and size are rewritten (nothing on the disk is touched). A file already listed under another record is refused.
+    unlist ('Remove From List'): removes only the database record, and only while the file is really missing; the disk is
+      never touched. A Files-tab record is deleted; a Legal Docs record keeps its other details and only loses the file
+      link (the record stays on the Legal Docs tab). Both are kept in custody_audit (ops 'file-relocate' / 'file-unlist')
+      and custody-audit.log, like the NEW-129 deletions."""
+    name, row, case = _file_record(conn, table, record_id)
+    old_path = str(row["path"] or "")
+    current = stored_path(conn, old_path)
+    before = {"record": "legal" if name == "legal_docs" else "file", "record_id": row["id"], "filename": row["filename"] or "", "path": old_path,
+              "size": row["size"], "kind": (row["kind"] if "kind" in row.keys() else row["record_type"]) or ""}
+    if old_path.strip() and current.is_file():
+        raise ValueError(f"{row['filename']} is on the disk again, so there is nothing to " + ("relocate." if action == "relocate" else "remove from the list."))
+    if action == "unlist":
+        if name == "legal_docs":
+            conn.execute("UPDATE legal_docs SET filename = '', path = '', size = 0, updated = ? WHERE id = ?", (now(), row["id"]))
+        else:
+            conn.execute("DELETE FROM files WHERE id = ?", (row["id"],))
+        line = _audit_file_link(conn, case, "file-unlist", "Missing file removed from the Files tab list (the disk was not touched)", before, None)
+        return {"ok": True, "removed": row["filename"], "record": before["record"], "kept_record": name == "legal_docs", "logged": line["at"]}
+    chosen = clean_location(payload.get("path"))
+    if not chosen:
+        raise ValueError("Choose the file.")
+    target = Path(chosen)
+    try:
+        real, base = target.resolve(), case_path(conn, case).resolve()
+        within = real.is_relative_to(base) and real != base
+    except (OSError, ValueError):
+        within = False
+    if not within:
+        raise OutsideCase(f"{target.name} is not inside this case's folder. Choose the file where it is now, inside the case folder (or move it there first).")
+    if not real.is_file():
+        raise ValueError(f"{target.name} is not a file that can be read. Choose the file where it is now.")
+    stored = vault_relative(conn, real) if name == "legal_docs" else str(target)
+    other = conn.execute("SELECT id, filename FROM files WHERE path IN (?, ?) AND NOT (? = 'files' AND id = ?)", (str(target), str(real), name, row["id"])).fetchone()
+    if other is None and name == "legal_docs":
+        other = conn.execute("SELECT id, filename FROM legal_docs WHERE path = ? AND id != ?", (stored, row["id"])).fetchone()
+    if other is not None:
+        raise ValueError(f"{real.name} is already listed on the Files tab, so it can't be linked a second time. Remove the missing entry from the list instead.")
+    size = real.stat().st_size
+    thumbs.forget(current, thumb_dir()) if old_path.strip() else None
+    if name == "legal_docs":
+        conn.execute("UPDATE legal_docs SET filename = ?, path = ?, size = ?, updated = ? WHERE id = ?", (real.name, stored, size, now(), row["id"]))
+    else:
+        conn.execute("UPDATE files SET filename = ?, path = ?, size = ? WHERE id = ?", (real.name, stored, size, row["id"]))
+    line = _audit_file_link(conn, case, "file-relocate", "Missing file relinked on the Files tab", before, {"filename": real.name, "path": stored, "size": size})
+    return {"ok": True, "filename": real.name, "path": stored, "size": size, "record": before["record"], "logged": line["at"]}
+
+
+def case_file_target(conn, case, raw_path: str) -> Path:
+    if not str(raw_path or "").strip():
+        raise NotFound("That file has no path.")
+    target = stored_path(conn, raw_path)
+    folder = case_path(conn, case)
+    try:
+        real, base = target.resolve(), folder.resolve()
+        within = real.is_relative_to(base) and real != base
+    except (OSError, ValueError):
+        within = False
+    if not within:
+        raise OutsideCase(f"{target.name} is not inside this case's folder, so it is not opened from here. Use Download or Show in Explorer.")
+    if not real.is_file():
+        raise NotFound(f"{target.name} is no longer in the case folder (moved or deleted outside DFR Manager).")
+    return real
+
+
+def open_in_viewer(target: Path) -> None:
+    """Open a file in the program Windows uses for it (os.startfile), like a double-click in Explorer."""
+    hook = os.environ.get("DFR_TEST_OPEN_LOG")
+    if hook:  # automated tests only: record what would have been opened
+        with open(hook, "a", encoding="utf-8") as log:
+            log.write(json.dumps({"path": str(target), "viewer": True}) + "\n")
+        return
+    if sys.platform == "win32":
+        os.startfile(str(target))  # noqa: S606 - a file in the case folder (case_file_target) or a desk export
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+
+
+# ---- NEW-127: the case header's Print: chosen documents, in the chosen order, printed or exported as one PDF ----
+def item_pdf_builder():
+    try:
+        from item_pdf import build_item_pdf
+    except ImportError as exc:
+        raise MissingPackage(REPORTLAB_MISSING) from exc
+    return build_item_pdf
+
+
+def _pdf_beside(path: Path) -> Path | None:
+    """A Word report's PDF copy saved next to it with the same name (Word > Save as PDF), if there is one."""
+    for candidate in (path.with_suffix(".pdf"), path.with_suffix(".PDF")):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+DOCX_NOT_INCLUDED = ("Word document: DFR Manager cannot turn a .docx into a PDF without Microsoft Word, so it is not included. "
+                     "Open it in Word, Save as PDF in the same folder with the same name, and it can be included.")
+
+
+def case_printables(conn, case) -> dict:
+    """NEW-127: what the Print dialog offers for a case, in groups. Each entry has a key the bundle endpoint accepts;
+    entries that cannot be included (a Word-only report, a missing file) say why."""
+    rows = conn.execute("SELECT * FROM evidence WHERE case_id = ? ORDER BY year, seq", (case["id"],)).fetchall()
+    from item_text import device_description as _describe
+    items = [{"key": f"item:{row['id']}", "group": "Evidence item details", "label": f"{row['evidence_number']} · {_describe(dict(row))}", "ok": True}
+             for row in rows]
+    reports = []
+    for row in conn.execute("SELECT * FROM files WHERE case_id = ? AND kind = 'report' ORDER BY id", (case["id"],)):
+        path = Path(row["path"] or "")
+        entry = {"key": f"file:{row['id']}", "group": "DFR reports", "label": row["filename"], "ok": True, "note": ""}
+        if not path.is_file():
+            entry.update(ok=False, note="Missing: the file is no longer in its folder.")
+        elif path.suffix.lower() == ".pdf":
+            pass
+        elif path.suffix.lower() == ".docx" and _pdf_beside(path):
+            entry["note"] = f"Included from its PDF copy, {_pdf_beside(path).name}."
+        else:
+            entry.update(ok=False, note=DOCX_NOT_INCLUDED if path.suffix.lower() in (".docx", ".doc") else "Only PDF files can be included.")
+        reports.append(entry)
+    custody = []
+    if rows and any(conn.execute("SELECT 1 FROM custody WHERE evidence_id = ?", (row["id"],)).fetchone() for row in rows):
+        custody.append({"key": "custody:all", "group": "Custody forms", "label": "Chain of custody report (all items)", "ok": True})
+    seen = set()
+    ids = [row["id"] for row in rows]
+    entries = conn.execute(f"SELECT c.*, e.evidence_number FROM custody c JOIN evidence e ON e.id = c.evidence_id WHERE c.evidence_id IN ({','.join('?' * len(ids))}) "
+                           "ORDER BY COALESCE(c.at, ''), c.created, c.id", ids).fetchall() if ids else []
+    for entry in entries:
+        group_key = entry["txn_id"] or f"c{entry['id']}"
+        if group_key in seen:
+            continue
+        seen.add(group_key)
+        members = [e for e in entries if (e["txn_id"] or f"c{e['id']}") == group_key]
+        who = " → ".join(part for part in (entry["from_person"] or entry["from_agency"] or "", entry["to_person"] or entry["to_agency"] or "") if part)
+        numbers = ", ".join(e["evidence_number"] for e in members)
+        custody.append({"key": f"txn:{entry['txn_id']}" if entry["txn_id"] else f"entry:{entry['id']}", "group": "Custody forms",
+                        "label": f"Custody transaction · {mdy(entry['at'] or '')} {entry['action'] or 'Transfer'}{' · ' + who if who else ''} · {numbers}", "ok": True})
+    for row in conn.execute("SELECT * FROM files WHERE case_id = ? AND kind = 'custody' ORDER BY id", (case["id"],)):
+        path = Path(row["path"] or "")
+        ok = path.is_file() and path.suffix.lower() in CUSTODY_UPLOAD_TYPES  # NEW-128: scanned pictures are printed as a page
+        custody.append({"key": f"file:{row['id']}", "group": "Custody forms", "label": f"Saved: {row['filename']}", "ok": ok,
+                        "note": "" if ok else ("Missing: the file is no longer in its folder." if not path.is_file() else CUSTODY_UPLOAD_REFUSED)})
+    documents = case_document_printables(conn, case)  # NEW-132
+    return {"groups": [{"name": "Evidence item details", "entries": items}, {"name": "DFR reports", "entries": reports},
+                       {"name": "Custody forms", "entries": custody}, {"name": "Case documents", "entries": documents}]}
+
+
+PRINT_DOC_TYPES = (".pdf",) + CUSTODY_PICTURES  # NEW-132: PDFs, and pictures printed as a page each
+PRINT_SCAN_LIMIT = 5000  # NEW-132: at most this many files are looked at in a case folder
+
+
+def _print_key_path(path: Path) -> str:
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+
+def _picture_note(path: Path) -> str:
+    if path.suffix.lower() in report_photos.HEIC_EXTS and not report_photos.heic_supported():
+        return report_photos.heic_message(path.name)
+    return ""
+
+
+def case_document_printables(conn, case) -> list:
+    """NEW-132 (1.0.31): the Print dialog's 'Case documents': the PDFs (and pictures) uploaded on the Files tab, the
+    legal documents, then any other PDF / picture in the case folder that no other group lists (a file appears once:
+    files already offered as reports or custody forms, a Word report's PDF copy and item photos are left out)."""
+    entries = []
+    listed = set()
+    for row in conn.execute("SELECT * FROM files WHERE case_id = ?", (case["id"],)):
+        listed.add(_print_key_path(stored_path(conn, row["path"] or "")))
+        if row["kind"] == "report":
+            beside = _pdf_beside(stored_path(conn, row["path"] or ""))
+            if beside:
+                listed.add(_print_key_path(beside))
+    for row in conn.execute("SELECT * FROM files WHERE case_id = ? AND kind = 'file' ORDER BY id", (case["id"],)):
+        path = stored_path(conn, row["path"] or "")
+        if path.suffix.lower() not in PRINT_DOC_TYPES:
+            continue
+        note = "Missing: the file is no longer in its folder." if not path.is_file() else _picture_note(path)
+        entries.append({"key": f"file:{row['id']}", "group": "Case documents", "label": f"{row['filename']} (case file)", "ok": not note, "note": note})
+    for row in conn.execute("SELECT * FROM legal_docs WHERE case_id = ? ORDER BY id", (case["id"],)):
+        if not row["path"]:
+            continue
+        path = stored_path(conn, row["path"])
+        listed.add(_print_key_path(path))
+        if path.suffix.lower() not in PRINT_DOC_TYPES:
+            continue
+        note = "Missing: the file is no longer in its folder." if not path.is_file() else _picture_note(path)
+        name = row["filename"] or path.name
+        entries.append({"key": f"legal:{row['id']}", "group": "Case documents", "label": f"{name} ({row['record_type'] or 'Legal document'})", "ok": not note, "note": note})
+    base = case_path(conn, case)
+    if base.is_dir():
+        seen = 0
+        found = []
+        for root, dirs, names in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(names, key=str.lower):
+                seen += 1
+                if seen > PRINT_SCAN_LIMIT:
+                    break
+                path = Path(root) / name
+                if path.suffix.lower() != ".pdf" or name.startswith("~$") or _print_key_path(path) in listed:
+                    continue
+                found.append(path)
+            if seen > PRINT_SCAN_LIMIT:
+                break
+        for path in found:
+            relative = path.relative_to(base).as_posix()
+            entries.append({"key": f"path:{relative}", "group": "Case documents", "label": f"{path.name} (case folder: {path.parent.relative_to(base).as_posix() or '.'})", "ok": True, "note": ""})
+    return entries
+
+
+def printable_pdf(conn, case, key: str) -> tuple[str, bytes]:
+    """NEW-127: (label, PDF bytes) for one Print dialog entry of this case."""
+    kind, _, ref = str(key or "").partition(":")
+    agency, examiner = setting(conn, "agency", ""), setting(conn, "examiner_name", "")
+    if kind == "item":
+        row = conn.execute("SELECT * FROM evidence WHERE id = ? AND case_id = ?", (int(ref or 0), case["id"])).fetchone()
+        if not row:
+            raise NotFound("An evidence item in the list is no longer on this case. Reload and try again.")
+        return f"{row['evidence_number']} item details", item_pdf_builder()(agency, dict(case), evidence_dict(conn, row), examiner=examiner, font_dir=FONTS)
+    if kind == "custody" and ref == "all":
+        rows = conn.execute("SELECT * FROM evidence WHERE case_id = ? ORDER BY year, seq", (case["id"],)).fetchall()
+        items = [evidence_dict(conn, row) for row in rows]
+        for item in items:
+            item["custody_corrections"] = custody_audit_rows(conn, evidence_id=item["id"])
+        return "Chain of custody report", custody_pdf_builder()(agency, dict(case), items, len(items), examiner=examiner, font_dir=FONTS)
+    if kind in ("txn", "entry"):
+        request = {"txn_id": ref} if kind == "txn" else {"custody_id": int(ref or 0)}
+        tcase, transaction, items = custody_transaction(conn, request)
+        if tcase["id"] != case["id"]:
+            raise NotFound("That custody transaction is not on this case.")
+        return f"Custody transaction {mdy(transaction.get('at') or '')}", transaction_pdf_builder()(agency, dict(tcase), transaction, items, font_dir=FONTS)
+    if kind == "legal":  # NEW-132: a legal document (PDF, or a picture printed as a page)
+        row = conn.execute("SELECT * FROM legal_docs WHERE id = ? AND case_id = ?", (int(ref or 0), case["id"])).fetchone()
+        if not row or not row["path"]:
+            raise NotFound("A legal document in the list is no longer on this case. Reload and try again.")
+        path = stored_path(conn, row["path"])
+        name = row["filename"] or path.name
+        if not path.is_file():
+            raise NotFound(f"{name} is no longer in its folder.")
+        if path.suffix.lower() in CUSTODY_PICTURES:
+            return name, picture_pdf(path)
+        if path.suffix.lower() != ".pdf":
+            raise ValueError(f"{name}: only PDF files and pictures can be included.")
+        return name, path.read_bytes()
+    if kind == "path":  # NEW-132: another PDF in the case folder (never outside it)
+        base = case_path(conn, case).resolve()
+        try:
+            path = (base / ref).resolve()
+        except OSError:
+            raise NotFound("That file is not in the case folder.") from None
+        if not path.is_relative_to(base) or path.suffix.lower() != ".pdf" or not path.is_file():
+            raise NotFound("That file is not a PDF in this case's folder. Reload and try again.")
+        return path.name, path.read_bytes()
+    if kind == "file":
+        row = conn.execute("SELECT * FROM files WHERE id = ? AND case_id = ?", (int(ref or 0), case["id"])).fetchone()
+        if not row:
+            raise NotFound("A file in the list is no longer on this case. Reload and try again.")
+        path = stored_path(conn, row["path"] or "")
+        if path.suffix.lower() == ".docx" and _pdf_beside(path):
+            path = _pdf_beside(path)
+        if not path.is_file():
+            raise NotFound(f"{row['filename']} is no longer in its folder.")
+        if row["kind"] in ("custody", "file") and path.suffix.lower() in CUSTODY_PICTURES:
+            return row["filename"], picture_pdf(path)  # NEW-128; NEW-132: case file pictures too
+        if path.suffix.lower() != ".pdf":
+            raise ValueError(f"{row['filename']}: {DOCX_NOT_INCLUDED}")
+        return row["filename"], path.read_bytes()
+    raise NotFound("That document is not available for printing.")
+
+
+def merge_pdfs(parts: list[tuple[str, bytes]]) -> tuple[bytes, int]:
+    """NEW-127: one PDF from the parts, in order, with a bookmark per document (pypdf, bundled in the exe)."""
+    from pypdf import PdfReader, PdfWriter
+    writer = PdfWriter()
+    for label, data in parts:
+        try:
+            reader = PdfReader(BytesIO(data))
+            if reader.is_encrypted:
+                reader.decrypt("")
+            start = len(writer.pages)
+            for page in reader.pages:
+                writer.add_page(page)
+        except Exception as exc:
+            raise ValueError(f"{label} could not be added to the combined PDF ({exc.__class__.__name__}). It may be damaged or password protected.") from None
+        try:
+            writer.add_outline_item(title=label, page_number=start)
+        except Exception:
+            pass
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue(), len(writer.pages)
+
+
+def print_bundle(conn, case, payload: dict) -> dict:
+    keys = [str(key) for key in (payload.get("keys") or []) if str(key or "").strip()]
+    if not keys:
+        raise ValueError("Tick at least one document.")
+    if len(keys) > 200:
+        raise ValueError("Choose at most 200 documents at a time.")
+    parts = [printable_pdf(conn, case, key) for key in keys]
+    data, pages = merge_pdfs(parts)
+    tag = re.sub(r"[^A-Za-z0-9\-]+", "-", case["case_number"]).strip("-") or "case"
+    mode = str(payload.get("mode") or "print")
+    if mode != "export":
+        target = export_path(f"Print-{tag}", ".pdf")
+        target.write_bytes(data)
+        return {"filename": target.name, "download": f"/api/download?name={target.name}", "pages": pages, "documents": len(parts)}
+    folder_text = str(payload.get("folder") or "").strip()
+    folder = Path(folder_text) if folder_text else case_folder(conn, case) / DOCS
+    if not folder.is_absolute():
+        raise ValueError("Choose the folder to save the PDF in.")
+    if not folder_text:
+        folder.mkdir(parents=True, exist_ok=True)
+    if not folder.is_dir():
+        raise ValueError(f"That folder does not exist: {folder}.")
+    name = safe_name(str(payload.get("filename") or "").strip() or f"{case['case_number']} - Case documents - {datetime.now():%Y-%m-%d}", 150)
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    target = folder / name
+    if target.exists() and not payload.get("overwrite"):
+        raise FileExistsError(f"{name} already exists in {folder}. Replace it?")
+    target.write_bytes(data)
+    listed = False
+    try:
+        if target.resolve().is_relative_to(case_path(conn, case).resolve()):
+            record_file(conn, case["id"], None, target, "file")  # saved in the case folder: listed on the Files tab
+            listed = True
+    except (OSError, ValueError):
+        pass
+    return {"saved": str(target), "folder": str(folder), "pages": pages, "documents": len(parts), "listed": listed}
+
+
+# ---------------- NEW-111 (1.0.25): the evidence list kept as an Excel file in a folder of the user's choosing ----------------
+SYNC_DEFAULT_NAME = "DFR Evidence List.xlsx"
+
+
+def sync_file_name(raw) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", str(raw or "")).strip().strip(".") or SYNC_DEFAULT_NAME
+    if not name.lower().endswith(".xlsx"):
+        name += ".xlsx"
+    return name[:120]
+
+
+def sync_info(conn) -> dict:
+    return {
+        "sync_enabled": setting(conn, "sync_enabled", "") == "1",
+        "sync_folder": setting(conn, "sync_folder", ""),
+        "sync_name": setting(conn, "sync_name", "") or SYNC_DEFAULT_NAME,
+        "sync_last_at": setting(conn, "sync_last_at", ""),
+        "sync_last_path": setting(conn, "sync_last_path", ""),
+        "sync_error": setting(conn, "sync_error", ""),
+        "sync_error_at": setting(conn, "sync_error_at", ""),
+    }
+
+
+def save_sync_settings(conn, payload: dict):
+    """Turn the synced list on / off, its folder and file name. Turning it on needs a folder that exists."""
+    folder = str(payload.get("folder", setting(conn, "sync_folder", "")) or "").strip().strip('"')
+    enabled = bool(payload.get("enabled", setting(conn, "sync_enabled", "") == "1"))
+    if folder:
+        folder = str(Path(folder).expanduser())
+    if enabled and not folder:
+        raise ValueError("Choose the folder the evidence list is kept in (for example a OneDrive or Google Drive folder).")
+    if enabled and not Path(folder).is_dir():
+        raise ValueError(f"The folder {folder} does not exist (or its drive is not connected). Choose another folder.")
+    set_setting(conn, "sync_folder", folder)
+    set_setting(conn, "sync_name", sync_file_name(payload.get("name", setting(conn, "sync_name", ""))))
+    set_setting(conn, "sync_enabled", "1" if enabled else "")
+
+
+def dfr_numbers(conn) -> dict:
+    """The highest DFR number used, the one added last and the next one a new item gets (this year's)."""
+    highest = conn.execute("SELECT evidence_number FROM evidence ORDER BY year DESC, seq DESC, id DESC LIMIT 1").fetchone()
+    latest = conn.execute("SELECT evidence_number FROM evidence ORDER BY id DESC LIMIT 1").fetchone()
+    _, upcoming = next_dfr(conn, date.today().year, setting(conn, "initials", ""))
+    return {"last": highest[0] if highest else "", "latest": latest[0] if latest else "", "next": upcoming}
+
+
+def synced_list_book(conn):
+    """NEW-111: the synced evidence list is the Export DFR workbook of every item (NEW-112: Summary with the last /
+    next DFR number and items per year, then a sheet per year and Other; NEW-115: no Extractions), opened on the Summary."""
+    book = dfr_book(conn, None)
+    book.active = 0
+    return book
+
+
+def write_synced_list(conn, reason: str = "") -> dict:
+    """Write the synced evidence list now (temp file in the same folder, then replace). Never raises: a missing folder
+    or a file held open (for example in Excel) is recorded and shown in Settings, and closing is never blocked."""
+    info = sync_info(conn)
+    folder = Path(info["sync_folder"]) if info["sync_folder"] else None
+    error, target = "", None
+    try:
+        if folder is None:
+            raise ValueError("No folder is chosen for the evidence list.")
+        if not folder.is_dir():
+            raise ValueError(f"The folder {folder} was not found (or its drive is not connected).")
+        target = folder / sync_file_name(info["sync_name"])
+        temp = folder / f".{target.stem}.{os.getpid()}.tmp.xlsx"
+        try:
+            synced_list_book(conn).save(temp)
+            for attempt in range(3):
+                try:
+                    os.replace(temp, target)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise ValueError(f"{target.name} could not be replaced: it is open in another program (for example Excel). "
+                                         "Close it there; the list is written again the next time the desk closes, or click Update now.") from None
+                    time.sleep(0.3)
+        finally:
+            temp.unlink(missing_ok=True)
+    except ValueError as exc:
+        error = str(exc)
+    except Exception as exc:  # disk full, no permission, ...
+        error = f"The evidence list could not be written to {folder}: {getattr(exc, 'strerror', None) or exc}"
+    try:
+        if error:
+            print(f"Synced evidence list ({reason or 'update'}) failed: {error}")
+            set_setting(conn, "sync_error", error)
+            set_setting(conn, "sync_error_at", now())
+        else:
+            set_setting(conn, "sync_last_at", now())
+            set_setting(conn, "sync_last_path", str(target))
+            set_setting(conn, "sync_error", "")
+            set_setting(conn, "sync_error_at", "")
+        conn.commit()
+    except sqlite3.Error:
+        pass
+    return {"ok": not error, "error": error, "path": str(target) if target and not error else ""}
+
+
+def shutdown_synced_list():
+    """NEW-111: on every way the desk closes (Quit, window closed, page closed / idle), keep the synced list current."""
+    try:
+        if _db is None:
+            return None
+        if setting(_db, "sync_enabled", "") != "1":
+            return None
+        return write_synced_list(_db, reason="closing")
+    except Exception:
+        print("The synced evidence list could not be updated while closing.")
+        return None
+
+
+def dfr_status(conn, year: int | None = None) -> dict:
+    """NEW-114 (1.0.27): for the top of the Evidence page: the next DFR number Add evidence gives (this year) and the
+    unused numbers skipped in the year's sequence (below the highest one used). Read live, so it follows add, delete
+    and renumber."""
+    year = int(year or date.today().year)
+    fmt = dfr_format(conn)
+    used = {row["seq"] for row in conn.execute("SELECT seq FROM evidence WHERE year = ? AND seq > 0", (year,))}
+    numbers = {str(row["evidence_number"]).lower() for row in conn.execute("SELECT evidence_number FROM evidence")}
+    _, upcoming = next_dfr(conn, year, setting(conn, "initials", ""))
+    top = max(used) if used else 0
+    skipped = [format_dfr(conn, year, seq, fmt) for seq in range(1, top) if seq not in used]
+    skipped = [number for number in skipped if number.lower() not in numbers]
+    return {"year": year, "next": upcoming, "skipped": skipped, "highest": format_dfr(conn, year, top, fmt) if top else "", "used": len(used)}
+
+
+# ---------------- NEW-116 (1.0.27): Export / Import items (.dfritems) ----------------
+# See docs/dfritems-format.md. A zip holding items.json (format "dfr-items", format_version 1) and README.txt.
+ITEMS_FORMAT = "dfr-items"
+ITEMS_FORMAT_VERSION = 1
+ITEMS_FILE = "items.json"
+ITEMS_SUFFIX = ".dfritems"
+# fields that only mean something on the desk that wrote them (row ids, numbering parts, folders, paths on that computer)
+ITEM_SKIP = {"id", "case_id", "year", "seq", "folder", "original_path", "working_path", "updated"}
+CASE_SKIP = {"id", "folder", "case_template_id", "officer_contact_id", "updated"}
+CHILD_SKIP = {"id", "evidence_id", "original_path", "working_path"}
+IMPORT_CHOICES = ("import", "skip", "merge", "renumber")
+
+
+def _plain(row, skip) -> dict:
+    return {key: row[key] for key in row.keys() if key not in skip and (row[key] is None or isinstance(row[key], (str, int, float)))}
+
+
+def export_items(conn, evidence_ids) -> Path:
+    """Write the chosen items, their cases, drives, extractions and the custody entries of those items (grouped by
+    transaction) to one .dfritems file. Photos and other files are not carried in format version 1 ('attachments' is
+    reserved for them)."""
+    ids = id_list(evidence_ids or [])
+    if not ids:
+        raise ValueError("Select at least one evidence item to export.")
+    rows = [conn.execute("SELECT * FROM evidence WHERE id = ?", (eid,)).fetchone() for eid in ids]
+    if any(row is None for row in rows):
+        raise NotFound("An evidence item to export was not found.")
+    rows.sort(key=lambda row: (_dfr_sort_key(row["evidence_number"]), row["id"]))
+    cases, items, txns = {}, [], {}
+    for row in rows:
+        case = conn.execute("SELECT * FROM cases WHERE id = ?", (row["case_id"],)).fetchone()
+        cases.setdefault(case["case_number"], _plain(case, CASE_SKIP))
+        item = _plain(row, ITEM_SKIP)
+        item["case_number"] = case["case_number"]
+        item["drives"] = [_plain(d, CHILD_SKIP) for d in conn.execute("SELECT * FROM drives WHERE evidence_id = ? ORDER BY id", (row["id"],))]
+        item["acquisitions"] = [_plain(a, CHILD_SKIP) for a in conn.execute("SELECT * FROM acquisitions WHERE evidence_id = ? ORDER BY id", (row["id"],))]
+        items.append(item)
+        for entry in conn.execute("SELECT * FROM custody WHERE evidence_id = ? ORDER BY COALESCE(at, ''), created, id", (row["id"],)):
+            key = entry["txn_id"] or f"c{entry['id']}"
+            txn = txns.setdefault(key, {"txn": key, **{k: entry[k] or "" for k in ("action", "at", "from_person", "from_agency", "to_person", "to_agency", "notes", "created")}, "items": []})
+            txn["items"].append(row["evidence_number"])
+    manifest = {
+        "format": ITEMS_FORMAT, "format_version": ITEMS_FORMAT_VERSION,
+        "source": {"app": APP_NAME, "version": APP_VERSION, "id": setting(conn, "desk_id", "") or "", "examiner": setting(conn, "examiner_name", ""),
+                   "agency": setting(conn, "agency", ""), "dfr_format": dfr_format(conn)},
+        "exported": now(), "cases": list(cases.values()), "items": items,
+        "custody": sorted(txns.values(), key=lambda t: (t["at"], t["created"])), "attachments": [],
+    }
+    target = export_path("DFR-Items", ITEMS_SUFFIX)
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(ITEMS_FILE, json.dumps(manifest, indent=1, ensure_ascii=False))
+        archive.writestr("README.txt", "DFR Manager items file (format dfr-items, version 1).\r\n"
+                                       "Import it in DFR Manager: Evidence > Export/Import > Import items.\r\n"
+                                       "items.json: source, exported, cases[], items[] (each with drives[] and acquisitions[]),\r\n"
+                                       "custody[] (one entry per transaction, listing the DFR numbers of its items) and\r\n"
+                                       "attachments[] (reserved; photos and files are not carried in version 1).\r\n")
+    return target
+
+
+def read_items_file(path: Path) -> dict:
+    """Read and check a .dfritems file. Only cases[].case_number, items[].evidence_number + case_number and the custody
+    fields are needed, so a lighter program (cases, evidence and custody only) can write the same file."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            if archive.getinfo(ITEMS_FILE).file_size > 200 * 1024 * 1024:
+                raise ValueError("The items file is too large.")
+            data = json.loads(archive.read(ITEMS_FILE).decode("utf-8"))
+    except (zipfile.BadZipFile, KeyError, UnicodeDecodeError, json.JSONDecodeError, OSError):
+        raise ValueError("This is not a DFR Manager items file (.dfritems).") from None
+    if not isinstance(data, dict) or data.get("format") != ITEMS_FORMAT:
+        raise ValueError("This is not a DFR Manager items file (.dfritems).")
+    version = data.get("format_version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise ValueError("The items file has no valid format version.")
+    if version > ITEMS_FORMAT_VERSION:
+        raise ValueError(f"This items file was made by a newer version (format {version}). Update DFR Manager, then import it.")
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        raise ValueError("The items file has no evidence items.")
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict) or not str(item.get("evidence_number") or "").strip() or not str(item.get("case_number") or "").strip():
+            raise ValueError("Every item in the file needs a DFR number and a case number.")
+        key = str(item["evidence_number"]).strip().lower()
+        if key in seen:
+            raise ValueError(f"The DFR number {item['evidence_number']} is in the file twice.")
+        seen.add(key)
+    for key in ("cases", "custody", "attachments"):
+        if not isinstance(data.get(key) or [], list):
+            raise ValueError(f"The items file's '{key}' is not a list.")
+    return data
+
+
+def _existing_item(conn, number: str):
+    return conn.execute("SELECT e.*, c.case_number FROM evidence e JOIN cases c ON c.id = e.case_id WHERE e.evidence_number = ? COLLATE NOCASE",
+                        (number.strip(),)).fetchone()
+
+
+def _describe(item) -> str:
+    get = item.get if isinstance(item, dict) else (lambda k: item[k] if k in item.keys() else "")
+    device = " ".join(str(get(k) or "") for k in ("make", "model")).strip()
+    return " · ".join(str(part) for part in (get("evidence_type"), device, get("owner")) if part)
+
+
+def items_import_preview(conn, path: Path, filename: str = "") -> dict:
+    """NEW-116: what importing the file would do, before anything is changed. The file is kept under DATA/imports for
+    the apply step."""
+    data = read_items_file(path)
+    token = secrets.token_hex(8)
+    folder = DATA / "imports"
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(path, folder / f"{token}{ITEMS_SUFFIX}")
+    case_rows = {str(c.get("case_number") or "").strip().lower() for c in data.get("cases") or [] if isinstance(c, dict)}
+    numbers = sorted({str(item["case_number"]).strip() for item in data["items"]}, key=str.lower)
+    cases = [{"case_number": number, "exists": bool(conn.execute("SELECT 1 FROM cases WHERE case_number = ? COLLATE NOCASE", (number,)).fetchone()),
+              "details": number.lower() in case_rows} for number in numbers]
+    custody_count = {}
+    for txn in data.get("custody") or []:
+        for number in (txn.get("items") or []) if isinstance(txn, dict) else []:
+            custody_count[str(number).strip().lower()] = custody_count.get(str(number).strip().lower(), 0) + 1
+    items = []
+    for item in data["items"]:
+        number = str(item["evidence_number"]).strip()
+        existing = _existing_item(conn, number)
+        items.append({"evidence_number": number, "case_number": str(item["case_number"]).strip(), "description": _describe(item),
+                      "custody": custody_count.get(number.lower(), 0), "conflict": bool(existing),
+                      "existing": f"{existing['evidence_number']} (case {existing['case_number']}): {_describe(existing)}" if existing else "",
+                      "default": "skip" if existing else "import"})
+    source = data.get("source") if isinstance(data.get("source"), dict) else {}
+    return {"token": token, "file": filename, "source": {k: str(source.get(k) or "") for k in ("app", "version", "examiner", "agency")},
+            "exported": str(data.get("exported") or ""), "format_version": data["format_version"], "cases": cases, "items": items,
+            "attachments": len(data.get("attachments") or [])}
+
+
+def _number_parts(conn, number: str, fallback_year: int) -> tuple[int, int]:
+    """The year and sequence number of an imported DFR number (kept as it was given on the other desk)."""
+    year_text = dfr_year_of(conn, {"evidence_number": number, "year": fallback_year, "created": ""})
+    year = int(year_text) if year_text.isdigit() else fallback_year
+    rest = number.split(year_text, 1)[1] if year_text.isdigit() and year_text in number else number
+    digits = re.findall(r"\d+", rest)
+    return year, int(digits[0]) if digits else 0
+
+
+def _insert_children(conn, table: str, evidence_id: int, rows):
+    columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")} - CHILD_SKIP
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        values = {k: v for k, v in row.items() if k in columns and (v is None or isinstance(v, (str, int, float)))}
+        keys = ["evidence_id", *values]
+        conn.execute(f"INSERT INTO {table}({', '.join(keys)}) VALUES({', '.join('?' for _ in keys)})", (evidence_id, *values.values()))
+
+
+def items_import_apply(conn, token: str, choices: dict, filename: str = "") -> dict:
+    """NEW-116: import a previewed .dfritems file. Per item: import (keeps the DFR number it was given on the other
+    desk), skip, merge (the number is already here: only custody entries not yet on that item are added; nothing on
+    it is changed) or renumber (import it with the next free DFR number here). Nothing existing is overwritten; an
+    item whose number is already here is skipped unless merge or renumber is chosen. Cases are matched by case number
+    and created from the file's details when missing. The entries of one custody transaction stay one transaction;
+    an entry already on the item (same transaction from the same source, or the same values) is not added again, so
+    importing the same file twice adds nothing. Every import is logged."""
+    if not re.fullmatch(r"[0-9a-f]{16}", str(token or "")):
+        raise ValueError("Choose the items file again.")
+    path = DATA / "imports" / f"{token}{ITEMS_SUFFIX}"
+    if not path.is_file():
+        raise NotFound("The previewed items file is no longer available. Choose it again.")
+    data = read_items_file(path)
+    choices = choices if isinstance(choices, dict) else {}
+    lowered = {str(k).strip().lower(): str(v or "").strip().lower() for k, v in choices.items()}
+    source = data.get("source") if isinstance(data.get("source"), dict) else {}
+    source_id = str(source.get("id") or source.get("examiner") or source.get("app") or "file")
+    case_details = {str(c.get("case_number") or "").strip().lower(): c for c in data.get("cases") or [] if isinstance(c, dict)}
+    evidence_columns = {r[1] for r in conn.execute("PRAGMA table_info(evidence)")}
+    allowed = evidence_columns - ITEM_SKIP - {"created"}
+    done = {"imported": [], "renumbered": [], "merged": [], "skipped": [], "cases_created": [], "custody_added": 0}
+    mapped = {}  # DFR number in the file (lower case) -> evidence id here
+    try:
+        for item in data["items"]:
+            number = str(item["evidence_number"]).strip()
+            choice = lowered.get(number.lower(), "")
+            existing = _existing_item(conn, number)
+            if choice not in IMPORT_CHOICES:
+                choice = "skip" if existing else "import"
+            if choice == "import" and existing:
+                choice = "skip"  # never overwrite
+            if choice == "merge" and not existing:
+                choice = "import"
+            if choice == "skip":
+                done["skipped"].append(number)
+                continue
+            if choice == "merge":
+                mapped[number.lower()] = existing["id"]
+                done["merged"].append(number)
+                continue
+            case_number = str(item["case_number"]).strip()
+            case = conn.execute("SELECT * FROM cases WHERE case_number = ? COLLATE NOCASE", (case_number,)).fetchone()
+            if not case:
+                details = {k: v for k, v in (case_details.get(case_number.lower()) or {}).items() if k not in CASE_SKIP and (v is None or isinstance(v, (str, int, float)))}
+                details = {k: ("" if v is None else v) for k, v in details.items()}
+                saved = save_case(conn, {**details, "case_number": case_number}, contacts=False)
+                case = conn.execute("SELECT * FROM cases WHERE id = ?", (saved["id"],)).fetchone()
+                done["cases_created"].append(case_number)
+            match = re.match(r"^(\d{4})", str(case["request_date"] or ""))
+            case_year = int(match.group(1)) if match else date.today().year
+            if choice == "renumber":
+                seq, new_number = next_dfr(conn, case_year, setting(conn, "initials", ""))
+                year = case_year
+            else:
+                year, seq = _number_parts(conn, number, case_year)
+                new_number = number
+            values = {k: v for k, v in item.items() if k in allowed and (v is None or isinstance(v, (str, int, float)))}
+            values.update(case_id=case["id"], evidence_number=new_number, year=year, seq=seq, created=str(item.get("created") or now()))
+            if "updated" in evidence_columns:
+                values["updated"] = now()
+            if "folder" in evidence_columns:
+                values["folder"] = item_folder_name(new_number, values.get("make") or "", values.get("model") or "")
+            keys = list(values)
+            evidence_id = conn.execute(f"INSERT INTO evidence({', '.join(keys)}) VALUES({', '.join('?' for _ in keys)})", tuple(values.values())).lastrowid
+            _insert_children(conn, "drives", evidence_id, item.get("drives"))
+            _insert_children(conn, "acquisitions", evidence_id, item.get("acquisitions"))
+            _merge_media(conn, evidence_id)  # NEW-118: an older export's source media fill the item's blank Hard drive fields
+            mapped[number.lower()] = evidence_id
+            if choice == "renumber":
+                done["renumbered"].append(f"{number} -> {new_number}")
+            else:
+                done["imported"].append(number)
+        for txn in data.get("custody") or []:
+            if not isinstance(txn, dict):
+                continue
+            fields = {k: str(txn.get(k) or "").strip() for k in ("action", "from_person", "from_agency", "to_person", "to_agency", "notes", "at")}
+            try:
+                fields["at"] = parse_date(fields["at"]) or fields["at"]
+            except ValueError:
+                pass
+            raw_txn = str(txn.get("txn") or json.dumps([fields, txn.get("items")], sort_keys=True))
+            txn_id = "i" + hashlib.sha1(f"{source_id}:{raw_txn}".encode()).hexdigest()[:12]
+            for number in txn.get("items") or []:
+                evidence_id = mapped.get(str(number).strip().lower())
+                if not evidence_id:
+                    continue
+                same = conn.execute("""SELECT 1 FROM custody WHERE evidence_id = ? AND (txn_id = ? OR (COALESCE(action, '') = ? AND COALESCE(at, '') = ?
+                                       AND COALESCE(from_person, '') = ? AND COALESCE(from_agency, '') = ? AND COALESCE(to_person, '') = ?
+                                       AND COALESCE(to_agency, '') = ? AND COALESCE(notes, '') = ?))""",
+                                    (evidence_id, txn_id, fields["action"], fields["at"], fields["from_person"], fields["from_agency"],
+                                     fields["to_person"], fields["to_agency"], fields["notes"])).fetchone()
+                if same:
+                    continue
+                conn.execute("""INSERT INTO custody(evidence_id, action, from_person, from_agency, to_person, to_agency, at, notes, created, txn_id)
+                                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                             (evidence_id, fields["action"], fields["from_person"], fields["from_agency"], fields["to_person"], fields["to_agency"],
+                              fields["at"], fields["notes"], str(txn.get("created") or now()), txn_id))
+                done["custody_added"] += 1
+        conn.execute("""INSERT INTO item_imports(at, file_name, source, source_version, exported, items_imported, items_skipped, custody_added,
+                        cases_created, details) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                     (now(), filename or path.name, " / ".join(str(source.get(k)) for k in ("examiner", "agency") if source.get(k)) or source_id,
+                      str(source.get("version") or ""), str(data.get("exported") or ""), len(done["imported"]) + len(done["renumbered"]),
+                      len(done["skipped"]), done["custody_added"], len(done["cases_created"]), json.dumps(done)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    path.unlink(missing_ok=True)
+    return done
+
+
+def items_import_log(conn, limit: int = 20) -> list[dict]:
+    return [dict(row) for row in conn.execute("SELECT * FROM item_imports ORDER BY id DESC LIMIT ?", (limit,))]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -5228,6 +7045,12 @@ class Handler(BaseHTTPRequestHandler):
                 year = int(query.get("year", [date.today().year])[0] or date.today().year)
                 self.send_json({"case_number": next_case_number(conn, year), "subfolder": setting(conn, "last_case_subfolder", "")})
                 return
+            if path == "/api/dfr-status":  # NEW-114
+                self.send_json(dfr_status(conn, int(query.get("year", [date.today().year])[0] or date.today().year)))
+                return
+            if path == "/api/items-import/log":  # NEW-116
+                self.send_json(items_import_log(conn))
+                return
             if path == "/api/next-dfr":
                 year = int(query.get("year", [date.today().year])[0] or date.today().year)
                 seq, number = next_dfr(conn, year, setting(conn, "initials", ""))
@@ -5240,7 +7063,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(list_case_templates(conn))
                 return
             if path == "/api/stats/legal":  # NEW-37: Search Warrants / Subpoenas for the Stats screen
-                self.send_json(legal_stats(conn, query.get("year", [""])[0], query.get("month", [""])[0]))
+                self.send_json(legal_stats(conn, query.get("year", [""])[0], query.get("month", [""])[0], query.get("through_day", [""])[0]))
+                return
+            if path == "/api/passcodes":  # NEW-105
+                self.send_json({"rows": passcode_rows(conn), "kinds": PASSCODE_KINDS, "sources": PASSCODE_SOURCES})
+                return
+            folders = re.fullmatch(r"/api/cases/(\d+)/folders", path)
+            if folders:  # NEW-104: the Add file folder picker
+                case = conn.execute("SELECT * FROM cases WHERE id = ?", (int(folders.group(1)),)).fetchone()
+                if not case:
+                    raise NotFound("Case not found.")
+                self.send_json({"folders": case_subfolders(conn, case), "default": DOCS, "case_folder": str(case_path(conn, case))})
                 return
             if path == "/api/cases":
                 agencies = agency_rows(conn)
@@ -5260,6 +7093,8 @@ class Handler(BaseHTTPRequestHandler):
                     evidence_dict(conn, row)
                     for row in conn.execute("SELECT * FROM evidence WHERE case_id = ? ORDER BY year, seq", (case["id"],))
                 ]
+                if sync_custody_forms(conn, case):  # NEW-123: forms in Documents/Custody Forms are listed on the Files tab
+                    conn.commit()
                 files = [dict(row) for row in conn.execute("SELECT * FROM files WHERE case_id = ? ORDER BY id DESC", (case["id"],))]
                 for row in files:  # NEW-36: a file moved or deleted outside the desk is flagged instead of failing later
                     row["missing"] = not Path(row["path"] or "").is_file()
@@ -5269,7 +7104,21 @@ class Handler(BaseHTTPRequestHandler):
                 shaped["agency_short"] = abbreviate_agency(shaped.get("request_agency") or "", agency_rows(conn))
                 shaped["officer_last"] = officer_last_name(shaped.get("request_officer_name") or "")
                 shaped["folder_missing"] = not case_path(conn, case).is_dir()
-                self.send_json({"case": shaped, "evidence": items, "files": files, "tasks": tasks, "legal": legal})
+                self.send_json({"case": shaped, "evidence": items, "files": files, "tasks": tasks, "legal": legal,
+                                "status_history": case_status_history(conn, case["id"])})  # NEW-144
+                return
+            printables = re.fullmatch(r"/api/cases/(\d+)/printables", path)
+            if printables:  # NEW-127
+                case = conn.execute("SELECT * FROM cases WHERE id = ?", (int(printables.group(1)),)).fetchone()
+                if not case:
+                    raise NotFound("Case not found.")
+                self.send_json(case_printables(conn, case))
+                return
+            audit = re.fullmatch(r"/api/cases/(\d+)/custody-audit", path)
+            if audit:  # NEW-125
+                deleted = [{**dict(r), "file": json.loads(r["before_json"] or "{}")} for r in conn.execute(
+                    "SELECT * FROM custody_audit WHERE case_id = ? AND op = 'form-delete' ORDER BY id", (int(audit.group(1)),))]  # NEW-129
+                self.send_json({"rows": custody_audit_rows(conn, case_id=int(audit.group(1))), "form_deletes": deleted})
                 return
             if path == "/api/evidence":
                 rows = [
@@ -5469,7 +7318,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/browse":
                 kind = payload.get("kind") or "folder"
                 # NEW-47: the templates folder Browse uses the Explorer-style folder window, opened in the current folder
-                self.send_json({"path": browse(kind, str(payload.get("start") or "") if kind == "vault-folder" else "", str(payload.get("title") or "")[:120])})
+                start = str(payload.get("start") or "") if kind == "vault-folder" else ""
+                if kind == "case-file":  # NEW-142: starts in the case folder of the file being relocated
+                    start = str(relocate_start(conn, str(payload.get("record") or ""), int(payload.get("id") or 0)))
+                self.send_json({"path": browse(kind, start, str(payload.get("title") or "")[:120])})
                 return
             if path == "/api/browse-vault":
                 case_id = payload.get("case_id")
@@ -5510,7 +7362,8 @@ class Handler(BaseHTTPRequestHandler):
                     # still report warnings for a typo; default to the item's usual flow
                     kind = "warrant" if item.get("evidence_type") == "SW Data" else "mobile_full" if item.get("evidence_type") == "Etech" else "pc_full" if item.get("evidence_type") == "CPU" else "pc_portable"
                 no_extraction = payload.get("no_extraction") in (True, 1, "1", "Yes", "yes")
-                self.send_json({"warnings": report_precheck(conn, item, case, kind, payload.get("template") or "", no_extraction)})
+                no_exam = payload.get("no_exam") in (True, 1, "1", "Yes", "yes") if "no_exam" in payload else bool(item.get("no_exam"))
+                self.send_json({"warnings": report_precheck(conn, item, case, kind, payload.get("template") or "", no_extraction, no_exam)})
                 return
             if path == "/api/cases":
                 saved = save_case(conn, payload)
@@ -5539,17 +7392,21 @@ class Handler(BaseHTTPRequestHandler):
                     raise NotFound("Evidence item not found.")
                 payload["volume"], payload["scale"] = clean_volume(payload.get("volume"), payload.get("scale"), "Extraction volume")
                 cur = conn.execute(
-                    """INSERT INTO acquisitions(evidence_id, acquire_date, software, software_version, volume, scale, original_path, working_path, extraction_type, extraction_serial, created)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    """INSERT INTO acquisitions(evidence_id, acquire_date, software, software_version, volume, scale, original_path, working_path, extraction_type, extraction_serial, media_model, media_serial, log_file, log_source, created)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         evidence_id, parse_date(payload.get("acquire_date")), payload.get("software") or "",
                         payload.get("software_version") or "", payload.get("volume") or "", payload.get("scale") or "GB",
                         clean_location(payload.get("original_path")), clean_location(payload.get("working_path")), payload.get("extraction_type") or "",
-                        payload.get("extraction_serial") or "", now(),
+                        payload.get("extraction_serial") or "", "", "", *clean_log_link(payload), now(),  # NEW-139
                     ),
                 )
+                # NEW-118: the source media go to the item's Hard drive model / serial (blanks filled, never overwritten)
+                link_media(conn, cur.lastrowid, {key: payload.get(key) or "" for key, _ in MEDIA_FIELDS})
                 conn.commit()
-                self.send_json(dict(conn.execute("SELECT * FROM acquisitions WHERE id = ?", (cur.lastrowid,)).fetchone()))
+                saved_acq = dict(conn.execute("SELECT * FROM acquisitions WHERE id = ?", (cur.lastrowid,)).fetchone())
+                media_view(conn, conn.execute("SELECT * FROM evidence WHERE id = ?", (evidence_id,)).fetchone(), [saved_acq])
+                self.send_json(saved_acq)
                 return
             if path == "/api/artifacts/scan":
                 self.send_json(scan_axiom(payload.get("path"), payload.get("evidence_type")))
@@ -5567,6 +7424,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Drop one AXIOM report file (Report.html or Export.xml).")
                 self.send_json(scan_dropped_axiom(Path(self._spool), unquote(self.headers.get("X-Filename") or ""), unquote(self.headers.get("X-Evidence-Type") or "")))
                 return
+            if path == "/api/acquisitions/find-log":  # NEW-139: is the log that was read in this folder?
+                self.send_json(find_log(payload.get("folder") or "", payload.get("file") or "", payload.get("sha256") or ""))
+                return
+            match = re.fullmatch(r"/api/acquisitions/(\d+)/log-link", path)
+            if match:  # NEW-139: reconnect a broken log link (a file, or the folder that holds it)
+                saved = relink_log(conn, int(match.group(1)), payload)
+                conn.commit()
+                self.send_json(saved)
+                return
             if path == "/api/acquisitions/import":
                 if not payload.get("_raw"):
                     raise ValueError("Choose an extraction file.")
@@ -5578,15 +7444,21 @@ class Handler(BaseHTTPRequestHandler):
                     "acquire_date": parsed.get("acquire_date") or "",
                     "volume": parsed.get("acquisition_size") or device.get("size_text") or "",
                     "scale": parsed.get("acquisition_scale") or device.get("size_scale") or "GB",
-                    "make": device.get("brand") or "",
-                    "model": device.get("model") or "",
-                    "serial": device.get("unique_id") or "",
+                    # NEW-109: a computer imaging log's drive / media goes to media_model / media_serial, never make / model / serial
+                    "make": "" if parsed.get("media") else device.get("brand") or "",
+                    "model": "" if parsed.get("media") else device.get("model") or "",
+                    "serial": "" if parsed.get("media") else device.get("unique_id") or "",
+                    "media_model": (parsed.get("media") or {}).get("model") or "",
+                    "media_serial": (parsed.get("media") or {}).get("serial") or "",
                     "note": parsed.get("note") or "",
                     "extraction_type": parsed.get("extraction_type") or "",
                     "extraction_serial": parsed.get("extraction_serial") or "",  # NEW-70: TX1 S/N
                     "original_path": parsed.get("original_path") or "",  # NEW-70: TX1 Image Destination
                     "fields": parsed.get("fields") or [],
                     "kind": parsed.get("kind") or "",  # NEW-36: lets the page ask for the other Cellebrite PDF
+                    # NEW-139: an imaging log is linked, not stored: its name and SHA-256 let the page find it in the folder
+                    "log_file": Path(str(payload.get("_filename") or "").replace("\\", "/")).name if parsed.get("is_log") else "",
+                    "log_sha256": hashlib.sha256(payload.get("_raw") or b"").hexdigest() if parsed.get("is_log") else "",
                 })
                 return
             if path == "/api/custody":
@@ -5597,17 +7469,19 @@ class Handler(BaseHTTPRequestHandler):
                 for evidence_id in ids:
                     if not conn.execute("SELECT 1 FROM evidence WHERE id = ?", (evidence_id,)).fetchone():
                         raise NotFound(f"Evidence item {evidence_id} was not found. Nothing was recorded.")
+                txn_id = "t" + secrets.token_hex(6)  # NEW-110: the entries logged together are one transaction
+                logged = now()
                 for evidence_id in ids:
                     conn.execute(
-                        "INSERT INTO custody(evidence_id, action, from_person, from_agency, to_person, to_agency, at, notes, created) VALUES(?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO custody(evidence_id, action, from_person, from_agency, to_person, to_agency, at, notes, created, txn_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (
                             int(evidence_id), payload.get("action") or "Transfer", (payload.get("from_person") or "").strip(),
                             (payload.get("from_agency") or "").strip(), (payload.get("to_person") or "").strip(),
-                            (payload.get("to_agency") or "").strip(), parse_date(payload.get("at")) or today(), payload.get("notes") or "", now(),
+                            (payload.get("to_agency") or "").strip(), parse_date(payload.get("at")) or today(), payload.get("notes") or "", logged, txn_id,
                         ),
                     )
                 conn.commit()
-                self.send_json({"ok": True, "count": len(ids)})
+                self.send_json({"ok": True, "count": len(ids), "txn_id": txn_id})
                 return
             photo = re.fullmatch(r"/api/evidence/(\d+)/photos", path)
             if photo:
@@ -5655,11 +7529,28 @@ class Handler(BaseHTTPRequestHandler):
                     Path(self._spool).unlink(missing_ok=True)
                     self._spool = None
                     raise ValueError(f"This is only the preview of {source['filename']}, which is already in this case, so it was not added.")
-                target = self.place_upload(case_folder(conn, case))
+                # NEW-104 (1.0.24): into the folder picked on the page (X-Folder, relative to the case folder; the page
+                # always asks, with Documents preselected; '.' is the case folder itself).
+                folder = upload_subfolder(conn, case, self.headers.get("X-Folder"))
+                # NEW-128: Documents\Custody Forms takes PDFs and pictures (scanned, hand-signed forms), listed as
+                # custody forms; a same-named file is never replaced (unique_target adds ' (2)').
+                custody_upload = is_custody_forms_folder(conn, case, folder)
+                if custody_upload:
+                    wanted = unquote(self.headers.get("X-Filename") or "")
+                    if Path(wanted).suffix.lower() not in CUSTODY_UPLOAD_TYPES:
+                        Path(self._spool).unlink(missing_ok=True)
+                        self._spool = None
+                        raise ValueError(CUSTODY_UPLOAD_REFUSED)
+                target = self.place_upload(folder)
                 keep_modified_time(target, self.headers.get("X-Last-Modified"))
-                file_id = record_file(conn, case["id"], None, target, "file")
+                file_id = record_file(conn, case["id"], None, target, "custody" if custody_upload else "file")
                 conn.commit()
-                self.send_json({"id": file_id, "filename": target.name, "size": target.stat().st_size})
+                self.send_json({"id": file_id, "filename": target.name, "size": target.stat().st_size, "kind": "custody" if custody_upload else "file", "path": str(target)})
+                return
+            if path == "/api/passcodes":  # NEW-105
+                saved = save_passcode(conn, payload)
+                conn.commit()
+                self.send_json(saved)
                 return
             if path == "/api/legal":
                 case = conn.execute("SELECT * FROM cases WHERE id = ?", (int(payload.get("case_id") or 0),)).fetchone()
@@ -5784,9 +7675,18 @@ class Handler(BaseHTTPRequestHandler):
                 case = conn.execute("SELECT * FROM cases WHERE id = ?", (int(close.group(1)),)).fetchone()
                 if not case:
                     raise NotFound("Case not found.")
-                # NEW-36: open tasks do not block closing; the closed date is kept (reopen via Edit case clears it).
-                closed_on = case["closed_on"] or today()
-                conn.execute("UPDATE cases SET status = 'Closed', closed_on = ?, updated = ? WHERE id = ?", (closed_on, now(), case["id"]))
+                # NEW-36: open tasks do not block closing. NEW-144: the close is recorded in the case history.
+                close_case_row(conn, case, str(payload.get("reason") or ""))
+                conn.commit()
+                open_tasks = conn.execute("SELECT COUNT(*) AS n FROM tasks WHERE case_id = ? AND done = 0", (case["id"],)).fetchone()["n"]
+                self.send_json({**case_dict(conn.execute("SELECT * FROM cases WHERE id = ?", (case["id"],)).fetchone()), "open_tasks": open_tasks})
+                return
+            reopen = re.fullmatch(r"/api/cases/(\d+)/reopen", path)
+            if reopen:  # NEW-144: Reopen Case (an optional reason); closed cases are not locked, this restores Open
+                case = conn.execute("SELECT * FROM cases WHERE id = ?", (int(reopen.group(1)),)).fetchone()
+                if not case:
+                    raise NotFound("Case not found.")
+                reopen_case_row(conn, case, str(payload.get("reason") or ""))
                 conn.commit()
                 open_tasks = conn.execute("SELECT COUNT(*) AS n FROM tasks WHERE case_id = ? AND done = 0", (case["id"],)).fetchone()["n"]
                 self.send_json({**case_dict(conn.execute("SELECT * FROM cases WHERE id = ?", (case["id"],)).fetchone()), "open_tasks": open_tasks})
@@ -5800,16 +7700,106 @@ class Handler(BaseHTTPRequestHandler):
                 target = export_fpr(conn, ids, raw)
                 self.send_json({"filename": target.name, "download": f"/api/download?name={target.name}", "notes": EXPORT_NOTES.get("fpr") or []})
                 return
+            if path == "/api/items-export":  # NEW-116
+                target = export_items(conn, payload.get("evidence_ids") or [])
+                self.send_json({"filename": target.name, "download": f"/api/download?name={target.name}"})
+                return
+            if path == "/api/items-import/preview":  # NEW-116: the file is streamed (STREAMED_UPLOADS)
+                if not self._spool:
+                    raise ValueError("Choose an items file (.dfritems).")
+                try:
+                    preview = items_import_preview(conn, Path(self._spool), unquote(self.headers.get("X-Filename") or ""))
+                finally:
+                    Path(self._spool).unlink(missing_ok=True)
+                    self._spool = None
+                self.send_json(preview)
+                return
+            if path == "/api/items-import/apply":  # NEW-116
+                done = items_import_apply(conn, payload.get("token") or "", payload.get("choices") or {}, str(payload.get("file") or ""))
+                self.send_json(done | {"log": items_import_log(conn, 5)})
+                return
+            if path == "/api/custody/remove":  # NEW-125: confirmed, with a reason; the originals are kept
+                lines = remove_custody(conn, payload)
+                conn.commit()
+                write_custody_log(lines)
+                self.send_json({"ok": True, "removed": len(lines)})
+                return
+            relinked = re.fullmatch(r"/api/(files|legal)/(\d+)/(relocate|unlist)", path)
+            if relinked:  # NEW-142: a missing file: Relocate (relink) or Remove From List (record only)
+                out = relink_case_file(conn, relinked.group(1), int(relinked.group(2)), relinked.group(3), payload)
+                conn.commit()
+                self.send_json(out)
+                return
+            opened_file = re.fullmatch(r"/api/(files|legal)/(\d+)/open", path)
+            if opened_file:  # NEW-126: the default program opens the file (only inside the case folder)
+                table = "files" if opened_file.group(1) == "files" else "legal_docs"
+                row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (int(opened_file.group(2)),)).fetchone()
+                if not row:
+                    raise NotFound("That file was not found.")
+                case = conn.execute("SELECT * FROM cases WHERE id = ?", (row["case_id"],)).fetchone()
+                if not case:
+                    raise OutsideCase("That file is not on a case, so it is not opened from here.")
+                target = case_file_target(conn, case, row["path"])
+                open_in_viewer(target)
+                self.send_json({"ok": True, "opened": target.name})
+                return
+            bundle = re.fullmatch(r"/api/cases/(\d+)/(print-bundle|print-folder)", path)
+            if bundle:  # NEW-127
+                case = conn.execute("SELECT * FROM cases WHERE id = ?", (int(bundle.group(1)),)).fetchone()
+                if not case:
+                    raise NotFound("Case not found.")
+                if bundle.group(2) == "print-folder":
+                    start = str(payload.get("start") or "") or str(case_folder(conn, case) / DOCS)
+                    chosen = browse("vault-folder", start=start, title="Choose the folder for the combined PDF")
+                    self.send_json({"path": chosen, "cancelled": not chosen})
+                    return
+                try:
+                    out = print_bundle(conn, case, payload)
+                except FileExistsError as exc:
+                    safe_rollback(conn)
+                    self.send_json({"error": str(exc), "exists": True}, 409)
+                    return
+                conn.commit()
+                self.send_json(out)
+                return
+            if path == "/api/print/open":  # NEW-127: the combined PDF in the default PDF viewer (to print from there)
+                open_in_viewer(download_target(str(payload.get("name") or "")))
+                self.send_json({"ok": True})
+                return
+            if path == "/api/custody/transaction":  # NEW-110: one transaction's form (saved, or the unsaved entry)
+                target, saved = custody_transaction_report(conn, payload)
+                conn.commit()
+                self.send_json({"filename": target.name, "download": f"/api/download?name={target.name}", "saved": str(saved) if saved else ""})
+                return
+            if path == "/api/settings/sync":  # NEW-111
+                save_sync_settings(conn, payload)
+                conn.commit()
+                self.send_json(public_settings(conn))
+                return
+            if path == "/api/sync-list/now":  # NEW-111: Update now
+                result = write_synced_list(conn, reason="manual")
+                self.send_json(result | {"settings": public_settings(conn)})
+                return
             if path == "/api/custody/report":
                 case = conn.execute("SELECT * FROM cases WHERE id = ?", (int(payload.get("case_id") or 0),)).fetchone()
                 if not case:
                     raise NotFound("Case not found.")
-                target, saved = custody_report(
-                    conn, case, id_list(payload.get("evidence_ids") or []),
-                    bool(payload.get("save_copy")), copy_from=str(payload.get("copy_from") or ""),
-                )
+                try:
+                    target, saved = custody_report(
+                        conn, case, id_list(payload.get("evidence_ids") or []),
+                        bool(payload.get("save_copy")), copy_from=str(payload.get("copy_from") or ""),
+                        filename=str(payload.get("filename") or ""), overwrite=bool(payload.get("overwrite")),  # NEW-133
+                    )
+                except FileExistsError as exc:
+                    safe_rollback(conn)
+                    self.send_json({"error": str(exc), "exists": True}, 409)
+                    return
                 conn.commit()
-                self.send_json({"filename": target.name, "download": f"/api/download?name={target.name}", "saved": str(saved) if saved else ""})
+                total = conn.execute("SELECT COUNT(*) FROM evidence WHERE case_id = ?", (case["id"],)).fetchone()[0]
+                chosen = len(set(id_list(payload.get("evidence_ids") or []))) or total
+                self.send_json({"filename": target.name, "download": f"/api/download?name={target.name}", "saved": str(saved) if saved else "",
+                                "saved_name": saved.name if saved else "", "listed": bool(saved),
+                                "suggested": custody_default_name(case, chosen, total)})  # NEW-133: the editable default name
                 return
             if path == "/api/export/dfr":
                 ids = id_list(payload.get("evidence_ids") or []) or None
@@ -5831,9 +7821,18 @@ class Handler(BaseHTTPRequestHandler):
                             "UPDATE evidence SET no_extraction = ?, updated = ? WHERE id = ?",
                             (1 if payload.get("no_extraction") in (True, 1, "1", "Yes", "yes") else 0, now(), evidence["id"]),
                         )
+                    if "no_exam" in payload:  # NEW-134: the same for No exam conducted
+                        conn.execute(
+                            "UPDATE evidence SET no_exam = ?, updated = ? WHERE id = ?",
+                            (1 if payload.get("no_exam") in (True, 1, "1", "Yes", "yes") else 0, now(), evidence["id"]),
+                        )
                 except FileExistsError as exc:
                     safe_rollback(conn)
                     self.send_json({"error": str(exc), "exists": True}, 409)
+                    return
+                except LogLinkBroken as exc:  # NEW-139: the page offers to reconnect the log, use the summary, or cancel
+                    safe_rollback(conn)
+                    self.send_json({"error": str(exc), "log_link_broken": True, "broken": exc.broken}, 409)
                     return
                 except ReportFolderUnavailable as exc:  # NEW-61: the page offers the vault this once or another folder
                     safe_rollback(conn)
@@ -6110,11 +8109,27 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 self.send_json(saved)
                 return
+            edited = re.fullmatch(r"/api/custody/(\d+)", path)
+            if edited:  # NEW-125: a corrected custody record (reason required; the original is kept)
+                lines = edit_custody(conn, int(edited.group(1)), payload)
+                conn.commit()
+                write_custody_log(lines)
+                self.send_json({"ok": True, "edited": len(lines)})
+                return
+            match = re.fullmatch(r"/api/passcodes/(\d+)", path)
+            if match:  # NEW-105
+                saved = save_passcode(conn, payload, int(match.group(1)))
+                conn.commit()
+                self.send_json(saved)
+                return
             match = re.fullmatch(r"/api/acquisitions/(\d+)", path)
             if match:
                 current = conn.execute("SELECT * FROM acquisitions WHERE id = ?", (int(match.group(1)),)).fetchone()
                 if not current:
                     raise NotFound("Extraction not found.")
+                media_edit = {key: payload[key] for key, _ in MEDIA_FIELDS if key in payload}  # NEW-118: only the boxes sent
+                media_from_log = bool(payload.get("media_read"))  # read from a log: fill blanks, keep a different item value
+                new_log = clean_log_link(payload) if ("log_file" in payload or "log_source" in payload) else None  # NEW-139: only when sent
                 payload = {**dict(current), **payload}
                 payload["volume"], payload["scale"] = clean_volume(payload.get("volume"), payload.get("scale"), "Extraction volume")
                 conn.execute(
@@ -6127,6 +8142,9 @@ class Handler(BaseHTTPRequestHandler):
                         int(match.group(1)),
                     ),
                 )
+                link_media(conn, int(match.group(1)), media_edit, edit=not media_from_log)  # NEW-109 / NEW-118: the item's Hard drive fields
+                if new_log is not None:
+                    conn.execute("UPDATE acquisitions SET log_file = ?, log_source = ? WHERE id = ?", (*new_log, int(match.group(1))))
                 conn.commit()
                 self.send_json({"ok": True})
                 return
@@ -6179,6 +8197,13 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 self.send_json({"ok": True})
                 return
+            gone = re.fullmatch(r"/api/passcodes/(\d+)", path)
+            if gone:  # NEW-105: an entry made on the Passcodes page (item passcodes are changed on the item)
+                if not conn.execute("DELETE FROM passcodes WHERE id = ?", (int(gone.group(1)),)).rowcount:
+                    raise NotFound("That passcode entry was not found.")
+                conn.commit()
+                self.send_json({"ok": True})
+                return
             tmpl = re.fullmatch(r"/api/case-templates/(\d+)", path)
             if tmpl:
                 delete_case_template(conn, int(tmpl.group(1)))
@@ -6210,6 +8235,13 @@ class Handler(BaseHTTPRequestHandler):
                     drop_empty_set(conn, case, set_id)
                 conn.commit()
                 self.send_json({"ok": True})
+                return
+            form = re.fullmatch(r"/api/files/(\d+)", path)
+            form_row = conn.execute("SELECT * FROM files WHERE id = ?", (int(form.group(1)),)).fetchone() if form else None
+            if form_row is not None and form_row["kind"] == "custody":  # NEW-129: a custody form file (records stay)
+                line = delete_custody_form(conn, form_row)
+                conn.commit()
+                self.send_json({"ok": True, "deleted": line["filename"], "size": line["size"], "sha256": line["sha256"]})
                 return
             match = re.fullmatch(r"/api/(cases|evidence|acquisitions|files|tasks)/(\d+)", path)
             if not match:
@@ -6254,7 +8286,7 @@ REQUEST_LOCK = threading.RLock()
 # dialog or a heartbeat never waits behind (or blocks) other work.
 UPLOAD_CHUNK = 1024 * 1024
 # NEW-36: request bodies that are files are streamed to disk instead of read into memory.
-STREAMED_UPLOADS = re.compile(r"/api/files|/api/evidence/\d+/photos|/api/legal/\d+/file|/api/artifacts/scan-file|/api/cellebrite/scan-file")
+STREAMED_UPLOADS = re.compile(r"/api/items-import/preview|/api/files|/api/evidence/\d+/photos|/api/legal/\d+/file|/api/artifacts/scan-file|/api/cellebrite/scan-file")
 UNLOCKED_PATHS = {"/api/page-closed", "/api/heartbeat", "/api/window-state", "/api/browse", "/api/browse-vault", "/api/shutdown", "/", "/index.html", "/api/logo"}
 
 
@@ -6359,6 +8391,7 @@ def clean_exit(code: int = 0):
     stop_auto_backup_thread()
     got = REQUEST_LOCK.acquire(timeout=15)
     try:
+        shutdown_synced_list()  # NEW-111: the synced Excel evidence list (never blocks closing)
         shutdown_auto_backup()  # NEW-88: last snapshot of the current data, if it has changed
         close_db()
     except Exception:

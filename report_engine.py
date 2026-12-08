@@ -19,7 +19,7 @@ from docx.oxml import OxmlElement
 from docx.shared import Pt
 from lxml import etree
 
-from paragraphs_defaults import DEFAULT_PARAGRAPHS
+from paragraphs_defaults import DEFAULT_PARAGRAPHS, LEGACY_FACTORY_OPENINGS, without_warrant_authorization
 from magnet_artifacts import apply_artifact_list_numbering, write_artifact_paragraphs
 from cellebrite_report import write_cellebrite_artifacts  # NEW-76
 from report_photos import apply_photos, template_photo_slots
@@ -149,19 +149,116 @@ def save_overrides(data: dict) -> None:
     paragraphs_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+_OFFENSE_RE = re.compile(r"\{[^{}]*\}|\bOffenses?\b")
+
+
+def lower_offense(text: str) -> str:
+    """NEW-141 (1.0.32): the word 'offense' in report paragraph prose is lower case ('...the offense under
+    investigation'). 'Offense' stays only as the first word of a sentence or line. {Tokens} (and so the case's own
+    crime / 'Offense City' values) and ALL-CAPS headings are never touched. Applied each time paragraphs are read, so
+    wording saved by the user in Settings > Report wording is corrected without rewriting the saved file."""
+    text = text or ""
+
+    def fix(match):
+        word = match.group(0)
+        if word.startswith("{"):
+            return word
+        before = text[:match.start()]
+        if not before.strip() or re.search(r"(?:[.!?:][\"')\]]*[ \t]+|\n[ \t]*)$", before):
+            return word  # first word of a sentence or line
+        return word.lower()
+    return _OFFENSE_RE.sub(fix, text)
+
+
+def _norm_paragraph(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def tidy_filled_paragraph(text: str) -> str:
+    """Never leave blank leftover spaces or a space before a period."""
+    text = re.sub(r"[ \t]{2,}", " ", text or "")
+    text = re.sub(r" +([.,;:])", r"\1", text)
+    return text
+
+
+def apply_intake_owner_fallbacks(text: str, data: dict) -> str:
+    """NEW-136: drop the Intake date / releasing officer / owner clauses when those values are blank.
+
+    With no Intake record: 'On {DFR_Intake_Date} ' and ' by {Intake_ReleaseOfficer}' go, leaving
+    'I was provided this particular device, an Apple iPhone 13.'
+    With no owner: ', which I was advised this device belongs to {Device_Owner},' goes, leaving
+    'This particular device will be referred to as the source device throughout the remainder of this report.'
+    """
+    text = text or ""
+    data = data or {}
+    if not str(data.get("DFR_Intake_Date") or "").strip():
+        text = re.sub(r"On \{DFR_Intake_Date\} ", "", text)
+    if not str(data.get("Intake_ReleaseOfficer") or "").strip():
+        text = re.sub(r",? by \{Intake_ReleaseOfficer\}", "", text)
+    if not str(data.get("Device_Owner") or "").strip():
+        text = re.sub(r", which I was advised this device belongs to \{Device_Owner\},", "", text)
+    return text
+
+
+def migrate_saved_openings() -> None:
+    """NEW-136 / NEW-137: if paragraphs.json still holds the previous factory opening, drop that
+    override so the new default is used. A customized Case Agent opening still loses only the
+    'authorized by a search warrant' sentence. The file is rewritten only when something changes."""
+    path = paragraphs_path()
+    if not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    changed = False
+    for kind, bucket in list(data.items()):
+        if not isinstance(bucket, dict):
+            continue
+        factory = DEFAULT_PARAGRAPHS.get(kind) or {}
+        for key, text in list(bucket.items()):
+            if not isinstance(text, str):
+                continue
+            if (kind, key) in LEGACY_FACTORY_OPENINGS and _norm_paragraph(text) == _norm_paragraph(LEGACY_FACTORY_OPENINGS[(kind, key)]):
+                bucket.pop(key)
+                changed = True
+                continue
+            # NEW-137 only: drop the authorization sentence. Do not apply lower_offense here —
+            # NEW-141 leaves 'Offense' in the saved file and corrects it when the wording is read.
+            cleaned = without_warrant_authorization(text)
+            if key in factory and _norm_paragraph(cleaned) == _norm_paragraph(factory[key]):
+                bucket.pop(key)
+                changed = True
+                continue
+            if cleaned != text:
+                bucket[key] = cleaned
+                changed = True
+        if not bucket:
+            data.pop(kind, None)
+            changed = True
+    if changed:
+        try:
+            save_overrides(data)
+        except OSError:
+            pass
+
+
 def paragraphs_for(kind: str) -> dict:
+    migrate_saved_openings()
     base = dict(DEFAULT_PARAGRAPHS.get(kind, {}))
     overrides = load_overrides().get(kind) or {}
     if isinstance(overrides, dict):
         # Saved edits to paragraphs that no longer exist (e.g. the removed transfer
         # openings) are ignored rather than shown or used.
         base.update({k: v for k, v in overrides.items() if k in base and isinstance(v, str)})
-    return base
+    return {key: lower_offense(without_warrant_authorization(text)) for key, text in base.items()}  # NEW-141, NEW-137
 
 
 def paragraph_catalog(kind: str) -> list[dict]:
     current = paragraphs_for(kind)
-    factory = DEFAULT_PARAGRAPHS.get(kind, {})
+    factory = {key: lower_offense(without_warrant_authorization(text)) for key, text in DEFAULT_PARAGRAPHS.get(kind, {}).items()}  # NEW-141, NEW-137
     rows = []
     for key, text in current.items():
         rows.append({
@@ -178,6 +275,7 @@ def paragraph_catalog(kind: str) -> list[dict]:
 def save_paragraph(kind: str, key: str, text: str) -> None:
     if kind not in DEFAULT_PARAGRAPHS or key not in DEFAULT_PARAGRAPHS[kind]:
         raise ValueError("Unknown paragraph")
+    text = lower_offense(without_warrant_authorization(text))  # NEW-141, NEW-137
     data = load_overrides()
     # Drop saved edits for paragraphs that no longer exist while we are rewriting the file.
     bucket = {k: v for k, v in (data.get(kind) or {}).items() if k in DEFAULT_PARAGRAPHS[kind]}
@@ -271,11 +369,23 @@ def update_official_templates(folder: Path) -> list[str]:
     return done
 
 
+FLOW_ORDER = ["mobile_full", "mobile_portable", "pc_full", "pc_portable", "warrant"]  # NEW-140 (1.0.32): the order flows are listed in
+
+
+def template_flow_rank(name: str) -> int:
+    """NEW-140: where a template sits in the flow order (Mobile, Computer, Storage, SW Return) by the type word in its
+    file name; templates with no type word (and blank FPR forms) come after, by name."""
+    for rank, kind in enumerate(FLOW_ORDER):
+        if template_matches(name, kind):
+            return rank
+    return len(FLOW_ORDER)
+
+
 def list_templates(folder: Path) -> list[dict]:
     folder.mkdir(parents=True, exist_ok=True)
     official = {name.casefold() for name in OFFICIAL.values()}
     rows = []
-    for path in sorted(folder.glob("*.docx")):
+    for path in sorted(folder.glob("*.docx"), key=lambda p: (template_flow_rank(p.name), p.name.casefold(), p.name)):
         rows.append({
             "name": path.name,
             "official": path.name.casefold() in official,
@@ -481,6 +591,9 @@ def token_data(case: dict, evidence: dict, acquisition: dict, options: dict, set
         # NEW-36: the Evidence number is the agency's package number (optional); the DFR number is the examiner's item id.
         "evidence_ID": evidence.get("agency_number") or "",
         "Intake_Date": evidence.get("intake_date") or "",
+        # NEW-136: the Intake custody record for this item's DFR number (date and the From / releasing person).
+        "DFR_Intake_Date": _mdy(evidence.get("intake_date") or options.get("dfr_intake_date") or ""),
+        "Intake_ReleaseOfficer": (evidence.get("intake_from_person") or options.get("intake_release_officer") or "").strip(),
         "Request_Date": _mdy(case.get("opened_on")),
         "Device_Owner": evidence.get("owner") or case.get("owner") or "",
         "Request_Agency": request_agency,
@@ -652,6 +765,7 @@ def arial_content(element) -> None:
 
 
 def _add(doc: Document, text: str, data: dict, heading: bool = False) -> None:
+    text = apply_intake_owner_fallbacks(without_warrant_authorization(text or ""), data)
     text = fix_articles(text or "", data)
     blanks_found = getattr(doc, "blank_tokens", None)
     if blanks_found is not None:
@@ -660,7 +774,7 @@ def _add(doc: Document, text: str, data: dict, heading: bool = False) -> None:
             if value is None or str(value).strip() == "":
                 if name not in blanks_found:
                     blanks_found.append(name)
-    filled = fill_paragraph(text or "", data).strip()
+    filled = tidy_filled_paragraph(fill_paragraph(text or "", data)).strip()
     if not filled:
         return
     # NEW-36: a short line in capitals ("FORENSIC EXTRACTION", "FINDINGS OF FORENSIC EXAMINATION", "FORENSIC PROCESSING:")
@@ -692,6 +806,22 @@ def _add(doc: Document, text: str, data: dict, heading: bool = False) -> None:
             run.font.size = Pt(11)
             run.bold = True
             run.underline = True
+        arial_content(paragraph._element)  # NEW-69: all four font slots and the paragraph mark
+
+
+def _add_verbatim(doc: Document, text: str) -> None:
+    """NEW-139: text written line for line (an imaging log): Arial 11, single spaced, not bold, blank lines kept as
+    empty paragraphs, leading spaces / tabs kept. Nothing is filled in or restyled."""
+    body = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if not body.strip():
+        return
+    for line in body.split("\n"):
+        paragraph = doc.add_paragraph()
+        _single_space(paragraph)
+        if line:
+            run = paragraph.add_run(line.rstrip())
+            run.font.name = "Arial"
+            run.font.size = Pt(11)
         arial_content(paragraph._element)  # NEW-69: all four font slots and the paragraph mark
 
 
@@ -1321,6 +1451,13 @@ def fill_document(template: Path, values: dict, checks: dict, narrative: Documen
             _clear_placeholder(sdt)
             if folded == "py_text":
                 _fill_block(sdt, narrative)
+            elif folded == "py_acquire":
+                # NEW-139 (1.0.32): the imaging log is pasted as it is, one Word paragraph per log line (blank lines and
+                # indentation kept). Not through _add: a log is not paragraph text ({tokens}, a/an and short capitals
+                # lines are left alone).
+                note = Document()
+                _add_verbatim(note, str(lookup.get(folded) or ""))
+                _fill_block(sdt, note)
             elif folded in BLOCK_TAGS:
                 note = Document()
                 _add(note, str(lookup.get(folded) or ""), {})
